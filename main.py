@@ -24,9 +24,9 @@ SHEET_NAME = "gitreport"
 
 MEDIA_NAME = "Meta"
 
-# 標準ウェブサイトLeadイベント
-LEAD_ACTION_TYPES = {
-    "offsite_conversion.fb_pixel_lead"
+# 標準ウェブサイト購入（Purchase）イベント
+PURCHASE_ACTION_TYPES = {
+    "offsite_conversion.fb_pixel_purchase"
 }
 
 ATTRIBUTION_WINDOWS = ["1d_view", "7d_click"]
@@ -356,14 +356,14 @@ def fetch_insights(
 # CV取得
 # ==========================================
 
-def extract_lead_cv(actions):
+def extract_purchase_cv(actions):
     view_1d = 0.0
     click_7d = 0.0
 
     for action in actions or []:
         action_type = action.get("action_type", "")
 
-        if action_type not in LEAD_ACTION_TYPES:
+        if action_type not in PURCHASE_ACTION_TYPES:
             continue
 
         view_1d += float(action.get("1d_view") or 0)
@@ -414,7 +414,7 @@ def build_row(scope, data):
     )
 
     # CV
-    cv_view_1d, cv_click_7d = extract_lead_cv(
+    cv_view_1d, cv_click_7d = extract_purchase_cv(
         data.get("actions", [])
     )
 
