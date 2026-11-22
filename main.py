@@ -4,8 +4,13 @@ import json
 import time
 import calendar
 import logging
+import math
+import re
+import sys
+import uuid
 from datetime import date, datetime, timedelta
-from zoneinfo import ZoneInfo
+from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 import gspread
@@ -16,7 +21,7 @@ from google.oauth2.service_account import Credentials
 # 基本設定
 # ==========================================
 
-API_VERSION = "v26.0"
+API_VERSION = "v27.0"
 API_BASE = f"https://graph.facebook.com/{API_VERSION}"
 
 SECRET_NAME = "APP_SECRET_JSON"
@@ -75,9 +80,6 @@ REQUEST_TIMEOUT = 120
 MAX_RETRIES = 5
 PAGE_LIMIT = 500
 
-# スプレッドシート書き込み
-WRITE_CHUNK_SIZE = 500
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -92,20 +94,24 @@ session = requests.Session()
 # Secrets読み込み
 # ==========================================
 
+class ReportError(Exception):
+    """Only fixed diagnostics and validated numbers may be displayed."""
+
+
 def load_config():
     raw = os.environ.get(SECRET_NAME)
 
     if not raw:
-        raise RuntimeError(
+        raise ReportError(
             f"GitHub Secretsの{SECRET_NAME}が設定されていません。"
         )
 
     try:
         config = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(
+    except json.JSONDecodeError:
+        raise ReportError(
             f"{SECRET_NAME}が正しいJSON形式ではありません。"
-        ) from exc
+        ) from None
 
     try:
         meta = config["meta"]
@@ -113,10 +119,10 @@ def load_config():
         service_account = config["gcp_service_account"]
 
         token = meta["token"]
-        account_id = str(meta["account_id"])
+        account_id = str(meta["account_id"]).strip()
         spreadsheet_id = sheets["spreadsheet_id"]
 
-        if not token or not account_id or not spreadsheet_id:
+        if not isinstance(token, str) or not token.strip() or not account_id or not spreadsheet_id:
             raise ValueError("必須項目が空欄です。")
 
         if not service_account.get("client_email"):
@@ -125,10 +131,10 @@ def load_config():
         if not service_account.get("private_key"):
             raise ValueError("private_keyがありません。")
 
-    except (KeyError, ValueError, TypeError) as exc:
-        raise RuntimeError(
+    except (AttributeError, KeyError, ValueError, TypeError):
+        raise ReportError(
             "Secretsの設定項目が不足しています。"
-        ) from exc
+        ) from None
 
     # JSON内で改行が\\nになっている場合に対応
     service_account["private_key"] = (
@@ -138,6 +144,9 @@ def load_config():
     if account_id.startswith("act_"):
         account_id = account_id[4:]
 
+    if not re.fullmatch(r"[0-9]+", account_id):
+        raise ReportError("広告アカウントIDの形式が不正です。")
+
     return token, account_id, spreadsheet_id, service_account
 
 
@@ -145,88 +154,75 @@ def load_config():
 # Meta API通信
 # ==========================================
 
-def meta_get(url, token, params=None):
-    headers = {
-        "Authorization": f"Bearer {token}"
-    }
-
-    for attempt in range(MAX_RETRIES):
+def meta_get(url, token, params):
+    headers = {"Authorization": f"Bearer {token}"}
+    retry_statuses = {429, 500, 502, 503, 504}
+    for attempt in range(1, MAX_RETRIES + 1):
         try:
             response = session.get(
-                url,
-                headers=headers,
-                params=params,
-                timeout=REQUEST_TIMEOUT,
+                url, headers=headers, params=params, timeout=REQUEST_TIMEOUT,
+                allow_redirects=False,
             )
-
-            if response.status_code in (429, 500, 502, 503, 504):
-                raise requests.HTTPError(
-                    f"一時的なAPIエラー: HTTP {response.status_code}"
-                )
-
-            if response.status_code >= 400:
-                try:
-                    error = response.json().get("error", {})
-                    message = error.get("message", response.text[:300])
-                    code = error.get("code", "")
-                except ValueError:
-                    message = response.text[:300]
-                    code = ""
-
-                # トークン・パラメータのエラーは再試行しない
-                raise RuntimeError(
-                    f"Meta APIエラー HTTP {response.status_code}"
-                    f" / code={code}: {message}"
-                )
-
-            return response.json()
-
-        except (requests.Timeout, requests.ConnectionError,
-                requests.HTTPError) as exc:
-
-            if attempt == MAX_RETRIES - 1:
-                raise RuntimeError(
-                    f"Meta API取得に失敗しました: {exc}"
-                ) from exc
-
-            wait = min(2 ** (attempt + 1), 60)
-
-            logger.warning(
-                "API再試行 %s/%s（%s秒後）",
-                attempt + 1,
-                MAX_RETRIES,
-                wait,
-            )
-
-            time.sleep(wait)
-
-    raise RuntimeError("Meta APIの再試行回数を超えました。")
+        except (requests.Timeout, requests.ConnectionError):
+            problem = "Meta API connection failed."
+            retry = True
+        except requests.RequestException:
+            raise ReportError("Meta API request failed.") from None
+        else:
+            status = response.status_code
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+            if 200 <= status < 300 and isinstance(payload, dict) and "error" not in payload:
+                return payload
+            details = [f"HTTP {status}"]
+            error = payload.get("error") if isinstance(payload, dict) else None
+            if isinstance(error, dict):
+                for key in ("code", "error_subcode"):
+                    if type(error.get(key)) is int:
+                        details.append(f"{key}={error[key]}")
+            problem = "Meta API failed (" + ", ".join(details) + ")."
+            retry = status in retry_statuses
+        if not retry or attempt == MAX_RETRIES:
+            raise ReportError(problem) from None
+        wait = 2 ** attempt
+        logger.warning("Meta API retry %s/%s (%ss)", attempt, MAX_RETRIES, wait)
+        time.sleep(wait)
 
 
 def get_account_timezone(token, account_id):
-    url = f"{API_BASE}/act_{account_id}"
-
-    data = meta_get(
-        url,
-        token,
-        {"fields": "timezone_name"},
-    )
-
+    data = meta_get(f"{API_BASE}/act_{account_id}", token, {"fields": "timezone_name"})
     timezone_name = data.get("timezone_name")
-
-    if not timezone_name:
-        raise RuntimeError(
-            "広告アカウントのタイムゾーンを取得できませんでした。"
-        )
-
-    logger.info("広告アカウントのタイムゾーン: %s", timezone_name)
-
-    return ZoneInfo(timezone_name)
+    if not isinstance(timezone_name, str) or not timezone_name:
+        raise ReportError("広告アカウントのタイムゾーンを取得できませんでした。")
+    try:
+        return ZoneInfo(timezone_name)
+    except (ValueError, ZoneInfoNotFoundError):
+        raise ReportError("広告アカウントのタイムゾーンが不正です。") from None
 
 
-# ==========================================
-# 日付処理
-# ==========================================
+def next_cursor(endpoint, paging, params):
+    if not isinstance(paging["next"], str):
+        raise ReportError("Meta API returned invalid paging.")
+    target = urlsplit(paging["next"])
+    expected = urlsplit(endpoint)
+    if (target.scheme, target.netloc, target.path) != (expected.scheme, expected.netloc, expected.path):
+        raise ReportError("Meta API returned an unexpected paging destination.")
+    query = parse_qs(target.query, keep_blank_values=True)
+    if target.fragment or set(query) - (set(params) | {"after", "access_token"}):
+        raise ReportError("Meta API returned unsupported paging.")
+    cursors = paging.get("cursors", {})
+    if not isinstance(cursors, dict):
+        raise ReportError("Meta API returned invalid cursors.")
+    candidates = query.get("after", [])
+    if len(candidates) > 1:
+        raise ReportError("Meta API returned ambiguous paging.")
+    cursor = cursors.get("after", candidates[0] if candidates else None)
+    if not isinstance(cursor, str) or not cursor or (candidates and candidates != [cursor]):
+        raise ReportError("Meta API returned unsupported paging.")
+    return cursor
+
 
 def first_day_of_month(target):
     return target.replace(day=1)
@@ -338,56 +334,84 @@ def fetch_insights(
         params["breakdowns"] = breakdown
 
     all_data = []
-
-    while url:
+    seen = set()
+    while True:
         result = meta_get(url, token, params)
+        if not isinstance(result.get("data"), list):
+            raise ReportError("Meta API returned invalid data.")
+        for item in result["data"]:
+            validate_insight(item, breakdown, since, until)
+        all_data.extend(result["data"])
+        paging = result.get("paging", {})
+        if not isinstance(paging, dict):
+            raise ReportError("Meta API returned invalid paging.")
+        if "next" not in paging:
+            return all_data
+        cursor = next_cursor(url, paging, params)
+        if cursor in seen or token in cursor:
+            raise ReportError("Meta API returned an invalid or repeated cursor.")
+        seen.add(cursor)
+        params["after"] = cursor
 
-        all_data.extend(result.get("data", []))
 
-        url = result.get("paging", {}).get("next")
+def validate_insight(item, breakdown, since, until):
+    if not isinstance(item, dict):
+        raise ReportError("Meta API returned an invalid row.")
+    keys = ["date_start", "campaign_name", "adset_name", "ad_name"]
+    if breakdown:
+        keys.append(breakdown)
+    if any(not isinstance(item.get(key), str) or not item[key] for key in keys):
+        raise ReportError("Meta API returned an incomplete row.")
+    text = item["date_start"]
+    try:
+        day = date.fromisoformat(text)
+    except ValueError:
+        raise ReportError("Meta API returned an invalid date.") from None
+    if text != day.isoformat() or not since <= day <= until:
+        raise ReportError("Meta API returned an out-of-range date.")
+    actions = item.get("actions", [])
+    if not isinstance(actions, list) or any(
+        not isinstance(action, dict)
+        or not isinstance(action.get("action_type"), str) or not action["action_type"]
+        for action in actions
+    ):
+        raise ReportError("Meta API returned invalid actions.")
 
-        # paging.nextには検索条件が含まれる
-        params = None
 
-    return all_data
-
-
-# ==========================================
-# CV取得
-# ==========================================
-
-def extract_purchase_cv(actions):
-    view_1d = 0.0
-    click_7d = 0.0
-
-    for action in actions or []:
-        action_type = action.get("action_type", "")
-
-        if action_type not in PURCHASE_ACTION_TYPES:
+def extract_purchase_cv(actions, hourly=False):
+    totals = dict.fromkeys(ATTRIBUTION_WINDOWS, 0.0)
+    present = set()
+    for action in actions:
+        if action["action_type"] not in PURCHASE_ACTION_TYPES:
             continue
+        for window in ATTRIBUTION_WINDOWS:
+            if window not in action:
+                continue
+            raw = action[window]
+            try:
+                if type(raw) not in (str, int, float):
+                    raise ValueError
+                number = float(raw)
+            except (ValueError, OverflowError):
+                raise ReportError("Meta API returned an invalid purchase count.") from None
+            totals[window] += number
+            if not math.isfinite(totals[window]) or number < 0:
+                raise ReportError("Meta API returned an invalid purchase count.")
+            present.add(window)
 
-        view_1d += float(action.get("1d_view") or 0)
-        click_7d += float(action.get("7d_click") or 0)
+    result = []
+    for window in ATTRIBUTION_WINDOWS:
+        number = totals[window]
+        # Meta restricts off-Meta events by hour. Missing hourly values are unknown.
+        if hourly and window not in present:
+            result.append("")
+        else:
+            result.append(int(number) if number.is_integer() else number)
+    return result
 
-    return (
-        int(view_1d) if view_1d.is_integer() else view_1d,
-        int(click_7d) if click_7d.is_integer() else click_7d,
-    )
-
-
-# ==========================================
-# データ行作成
-# ==========================================
 
 def build_row(scope, data):
-    date_start = data.get("date_start")
-
-    if not date_start:
-        raise RuntimeError(
-            f"{scope}のデータにdate_startがありません。"
-        )
-
-    actual_date = date.fromisoformat(date_start)
+    actual_date = date.fromisoformat(data["date_start"])
     month_date = first_day_of_month(actual_date)
 
     # 日付列
@@ -415,7 +439,7 @@ def build_row(scope, data):
 
     # CV
     cv_view_1d, cv_click_7d = extract_purchase_cv(
-        data.get("actions", [])
+        data.get("actions", []), hourly=(scope == "hour")
     )
 
     return [
@@ -514,111 +538,105 @@ def collect_all_data(token, account_id, timezone):
 # ==========================================
 
 def connect_sheet(spreadsheet_id, service_account):
-    scopes = [
-        "https://www.googleapis.com/auth/spreadsheets",
-    ]
-
     credentials = Credentials.from_service_account_info(
         service_account,
-        scopes=scopes,
+        scopes=["https://www.googleapis.com/auth/spreadsheets"],
     )
-
     client = gspread.authorize(credentials)
+    client.set_timeout((15, 210))
+    return client.open_by_key(spreadsheet_id)
 
-    spreadsheet = client.open_by_key(spreadsheet_id)
 
+PUBLICATION_KEY = "meta_nikke_gitreport_publication"
+
+
+def raw_cell(value):
+    if value == "":
+        return {}
+    key = "stringValue" if isinstance(value, str) else "numberValue"
+    return {"userEnteredValue": {key: value}}
+
+
+def column_format(sheet_id, first, last, number_type, pattern):
+    return {"repeatCell": {
+        "range": {"sheetId": sheet_id, "startColumnIndex": first, "endColumnIndex": last},
+        "cell": {"userEnteredFormat": {"numberFormat": {"type": number_type, "pattern": pattern}}},
+        "fields": "userEnteredFormat.numberFormat",
+    }}
+
+
+def write_to_sheet(spreadsheet, data_rows):
+    # Use one transaction for grid expansion, data, formatting and the receipt.
+    rows = [HEADERS, *data_rows]
+    height = max(len(rows), 1000)
+    width = len(HEADERS)
+    metadata = spreadsheet.fetch_sheet_metadata(params={"fields":
+        "sheets(properties(sheetId,title,gridProperties)),developerMetadata(metadataId,metadataKey)"
+    })
+    properties = [sheet["properties"] for sheet in metadata["sheets"]]
+    sheet = next((item for item in properties if item["title"] == SHEET_NAME), None)
+    commands = []
+    if sheet is None:
+        in_use = {item["sheetId"] for item in properties}
+        sheet_id = 1
+        while sheet_id in in_use:
+            sheet_id += 1
+        commands.append({"addSheet": {"properties": {
+            "sheetId": sheet_id, "title": SHEET_NAME,
+            "gridProperties": {"rowCount": height, "columnCount": width, "frozenRowCount": 1},
+        }}})
+    else:
+        sheet_id = sheet["sheetId"]
+        grid = sheet["gridProperties"]
+        for dimension, needed, current in (
+            ("ROWS", height, grid["rowCount"]),
+            ("COLUMNS", width, grid["columnCount"]),
+        ):
+            if needed > current:
+                commands.append({"appendDimension": {
+                    "sheetId": sheet_id, "dimension": dimension, "length": needed - current,
+                }})
+        if grid.get("frozenRowCount", 0) != 1:
+            commands.append({"updateSheetProperties": {
+                "properties": {"sheetId": sheet_id, "gridProperties": {"frozenRowCount": 1}},
+                "fields": "gridProperties.frozenRowCount",
+            }})
+
+    commands.extend([
+        # A:M is owned by this report. Omitted values below the result are cleared.
+        {"updateCells": {
+            "range": {"sheetId": sheet_id, "startRowIndex": 0, "startColumnIndex": 0, "endColumnIndex": width},
+            "rows": [{"values": [raw_cell(value) for value in row]} for row in rows],
+            "fields": "userEnteredValue",
+        }},
+        column_format(sheet_id, 2, 4, "DATE", "yyyy-mm-dd"),
+        column_format(sheet_id, 11, 13, "NUMBER", "0.##"),
+    ])
+
+    for item in metadata.get("developerMetadata", []):
+        if item["metadataKey"] == PUBLICATION_KEY:
+            commands.append({"deleteDeveloperMetadata": {
+                "dataFilter": {"developerMetadataLookup": {"metadataId": item["metadataId"]}},
+            }})
+    receipt = uuid.uuid4().hex
+    commands.append({"createDeveloperMetadata": {"developerMetadata": {
+        "metadataKey": PUBLICATION_KEY, "metadataValue": receipt,
+        "location": {"spreadsheet": True}, "visibility": "DOCUMENT",
+    }}})
     try:
-        worksheet = spreadsheet.worksheet(SHEET_NAME)
-    except gspread.WorksheetNotFound:
-        worksheet = spreadsheet.add_worksheet(
-            title=SHEET_NAME,
-            rows=1000,
-            cols=len(HEADERS),
-        )
+        spreadsheet.batch_update({"requests": commands})
+    except Exception:
+        try:
+            state = spreadsheet.fetch_sheet_metadata(params={"fields": "developerMetadata(metadataKey,metadataValue)"})
+        except Exception:
+            raise ReportError("Google Sheetsの書き込み結果を確認できませんでした。") from None
+        if not any(
+            entry.get("metadataKey") == PUBLICATION_KEY and entry.get("metadataValue") == receipt
+            for entry in state.get("developerMetadata", [])
+        ):
+            raise ReportError("Google Sheetsの書き込み完了を確認できませんでした。") from None
+    logger.info("gitreport出力完了 / データ%s行", len(data_rows))
 
-    return worksheet
-
-
-# ==========================================
-# スプレッドシート書き込み
-# ==========================================
-
-def write_to_sheet(worksheet, data_rows):
-    rows = [HEADERS] + data_rows
-
-    required_rows = max(len(rows), 1000)
-    required_cols = len(HEADERS)
-
-    # 必要な行数・列数を確保
-    if worksheet.row_count < required_rows:
-        worksheet.add_rows(
-            required_rows - worksheet.row_count
-        )
-
-    if worksheet.col_count < required_cols:
-        worksheet.add_cols(
-            required_cols - worksheet.col_count
-        )
-
-    # 取得が完了してから既存データを消去
-    logger.info("既存データをクリアします。")
-    worksheet.clear()
-
-    # C・D列を日付形式に設定
-    date_format = {
-        "numberFormat": {
-            "type": "DATE",
-            "pattern": "yyyy-mm-dd",
-        }
-    }
-
-    worksheet.format("C:D", date_format)
-
-    # L・M列は数値
-    worksheet.format(
-        "L:M",
-        {
-            "numberFormat": {
-                "type": "NUMBER",
-                "pattern": "0.##",
-            }
-        },
-    )
-
-    # 分割して書き込み
-    for start in range(0, len(rows), WRITE_CHUNK_SIZE):
-        chunk = rows[start:start + WRITE_CHUNK_SIZE]
-
-        start_row = start + 1
-        end_row = start + len(chunk)
-
-        target_range = (
-            f"A{start_row}:M{end_row}"
-        )
-
-        worksheet.update(
-            range_name=target_range,
-            values=chunk,
-            value_input_option="RAW",
-        )
-
-        logger.info(
-            "書き込み完了 %s",
-            target_range,
-        )
-
-    # ヘッダー固定
-    worksheet.freeze(rows=1)
-
-    logger.info(
-        "gitreport出力完了 / データ%s行",
-        len(data_rows),
-    )
-
-
-# ==========================================
-# メイン処理
-# ==========================================
 
 def main():
     logger.info("Meta広告レポート処理開始")
@@ -643,20 +661,18 @@ def main():
 
     logger.info("全カテゴリ取得完了 / 合計%s行", len(rows))
 
-    # Google Sheets接続
-    worksheet = connect_sheet(
-        spreadsheet_id,
-        service_account,
-    )
-
-    # 出力
-    write_to_sheet(
-        worksheet,
-        rows,
-    )
-
+    spreadsheet = connect_sheet(spreadsheet_id, service_account)
+    write_to_sheet(spreadsheet, rows)
     logger.info("すべての処理が正常に完了しました。")
 
 
 if __name__ == "__main__":
-    main()
+    # Do not allow dependency diagnostics to publish request URLs or payloads.
+    for name in ("requests", "urllib3", "gspread", "google", "google.auth"):
+        logging.getLogger(name).setLevel(logging.CRITICAL + 1)
+    try:
+        main()
+    except ReportError as error:
+        sys.exit(str(error))
+    except Exception:
+        sys.exit("レポート処理に失敗しました。設定またはGoogle Sheetsへのアクセスを確認してください。")
