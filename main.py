@@ -24,7 +24,9 @@ API_VERSION = "v27.0"
 API_BASE = f"https://graph.facebook.com/{API_VERSION}"
 
 SECRET_NAME = "APP_SECRET_JSON"
+SHEET_NAME = "gitreport"
 
+MEDIA_NAME = "Meta"
 
 # 標準ウェブサイト購入（Purchase）イベント
 PURCHASE_ACTION_TYPES = {
@@ -434,7 +436,7 @@ def build_row(scope, data):
     )
 
     return [
-        "Meta",
+        MEDIA_NAME,
         scope,
         month_value,
         day_value,
@@ -552,7 +554,7 @@ def write_to_sheet(spreadsheet, data_rows, report=print):
         "sheets(properties(sheetId,title,gridProperties)),developerMetadata(metadataId,metadataKey)"
     })
     properties = [sheet["properties"] for sheet in metadata["sheets"]]
-    sheet = next((item for item in properties if item["title"] == "gitreport"), None)
+    sheet = next((item for item in properties if item["title"] == SHEET_NAME), None)
     commands = []
     if sheet is None:
         in_use = {item["sheetId"] for item in properties}
@@ -560,7 +562,7 @@ def write_to_sheet(spreadsheet, data_rows, report=print):
         while sheet_id in in_use:
             sheet_id += 1
         commands.append({"addSheet": {"properties": {
-            "sheetId": sheet_id, "title": "gitreport",
+            "sheetId": sheet_id, "title": SHEET_NAME,
             "gridProperties": {"rowCount": height, "columnCount": width, "frozenRowCount": 1},
         }}})
     else:
