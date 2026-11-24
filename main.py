@@ -1,9 +1,7 @@
-
 import os
 import json
 import time
 import calendar
-import logging
 import math
 import re
 import sys
@@ -17,6 +15,7 @@ import gspread
 from google.oauth2.service_account import Credentials
 
 
+
 # ==========================================
 # 基本設定
 # ==========================================
@@ -25,9 +24,7 @@ API_VERSION = "v27.0"
 API_BASE = f"https://graph.facebook.com/{API_VERSION}"
 
 SECRET_NAME = "APP_SECRET_JSON"
-SHEET_NAME = "gitreport"
 
-MEDIA_NAME = "Meta"
 
 # 標準ウェブサイト購入（Purchase）イベント
 PURCHASE_ACTION_TYPES = {
@@ -80,13 +77,6 @@ REQUEST_TIMEOUT = 120
 MAX_RETRIES = 5
 PAGE_LIMIT = 500
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
-
-logger = logging.getLogger(__name__)
-
 session = requests.Session()
 
 
@@ -94,7 +84,7 @@ session = requests.Session()
 # Secrets読み込み
 # ==========================================
 
-class ReportError(Exception):
+class ExportError(Exception):
     """Only fixed diagnostics and validated numbers may be displayed."""
 
 
@@ -102,14 +92,14 @@ def load_config():
     raw = os.environ.get(SECRET_NAME)
 
     if not raw:
-        raise ReportError(
+        raise ExportError(
             f"GitHub Secretsの{SECRET_NAME}が設定されていません。"
         )
 
     try:
         config = json.loads(raw)
     except json.JSONDecodeError:
-        raise ReportError(
+        raise ExportError(
             f"{SECRET_NAME}が正しいJSON形式ではありません。"
         ) from None
 
@@ -132,7 +122,7 @@ def load_config():
             raise ValueError("private_keyがありません。")
 
     except (AttributeError, KeyError, ValueError, TypeError):
-        raise ReportError(
+        raise ExportError(
             "Secretsの設定項目が不足しています。"
         ) from None
 
@@ -145,7 +135,7 @@ def load_config():
         account_id = account_id[4:]
 
     if not re.fullmatch(r"[0-9]+", account_id):
-        raise ReportError("広告アカウントIDの形式が不正です。")
+        raise ExportError("広告アカウントIDの形式が不正です。")
 
     return token, account_id, spreadsheet_id, service_account
 
@@ -154,7 +144,7 @@ def load_config():
 # Meta API通信
 # ==========================================
 
-def meta_get(url, token, params):
+def meta_get(url, token, params, report=print):
     headers = {"Authorization": f"Bearer {token}"}
     retry_statuses = {429, 500, 502, 503, 504}
     for attempt in range(1, MAX_RETRIES + 1):
@@ -167,7 +157,7 @@ def meta_get(url, token, params):
             problem = "Meta API connection failed."
             retry = True
         except requests.RequestException:
-            raise ReportError("Meta API request failed.") from None
+            raise ExportError("Meta API request failed.") from None
         else:
             status = response.status_code
             try:
@@ -180,47 +170,47 @@ def meta_get(url, token, params):
             error = payload.get("error") if isinstance(payload, dict) else None
             if isinstance(error, dict):
                 for key in ("code", "error_subcode"):
-                    if type(error.get(key)) is int:
+                    if type(error.get(key)) is int and 0 <= error[key] <= 2_147_483_647:
                         details.append(f"{key}={error[key]}")
             problem = "Meta API failed (" + ", ".join(details) + ")."
             retry = status in retry_statuses
         if not retry or attempt == MAX_RETRIES:
-            raise ReportError(problem) from None
+            raise ExportError(problem) from None
         wait = 2 ** attempt
-        logger.warning("Meta API retry %s/%s (%ss)", attempt, MAX_RETRIES, wait)
+        report('Meta API retry %s/%s (%ss)' % (attempt, MAX_RETRIES, wait,))
         time.sleep(wait)
 
 
-def get_account_timezone(token, account_id):
-    data = meta_get(f"{API_BASE}/act_{account_id}", token, {"fields": "timezone_name"})
+def get_account_timezone(token, account_id, report=print):
+    data = meta_get(f"{API_BASE}/act_{account_id}", token, {"fields": "timezone_name"}, report)
     timezone_name = data.get("timezone_name")
     if not isinstance(timezone_name, str) or not timezone_name:
-        raise ReportError("広告アカウントのタイムゾーンを取得できませんでした。")
+        raise ExportError("広告アカウントのタイムゾーンを取得できませんでした。")
     try:
         return ZoneInfo(timezone_name)
     except (ValueError, ZoneInfoNotFoundError):
-        raise ReportError("広告アカウントのタイムゾーンが不正です。") from None
+        raise ExportError("広告アカウントのタイムゾーンが不正です。") from None
 
 
 def next_cursor(endpoint, paging, params):
     if not isinstance(paging["next"], str):
-        raise ReportError("Meta API returned invalid paging.")
+        raise ExportError("Meta API returned invalid paging.")
     target = urlsplit(paging["next"])
     expected = urlsplit(endpoint)
     if (target.scheme, target.netloc, target.path) != (expected.scheme, expected.netloc, expected.path):
-        raise ReportError("Meta API returned an unexpected paging destination.")
+        raise ExportError("Meta API returned an unexpected paging destination.")
     query = parse_qs(target.query, keep_blank_values=True)
     if target.fragment or set(query) - (set(params) | {"after", "access_token"}):
-        raise ReportError("Meta API returned unsupported paging.")
+        raise ExportError("Meta API returned unsupported paging.")
     cursors = paging.get("cursors", {})
     if not isinstance(cursors, dict):
-        raise ReportError("Meta API returned invalid cursors.")
+        raise ExportError("Meta API returned invalid cursors.")
     candidates = query.get("after", [])
     if len(candidates) > 1:
-        raise ReportError("Meta API returned ambiguous paging.")
+        raise ExportError("Meta API returned ambiguous paging.")
     cursor = cursors.get("after", candidates[0] if candidates else None)
     if not isinstance(cursor, str) or not cursor or (candidates and candidates != [cursor]):
-        raise ReportError("Meta API returned unsupported paging.")
+        raise ExportError("Meta API returned unsupported paging.")
     return cursor
 
 
@@ -301,6 +291,7 @@ def fetch_insights(
     scope,
     since,
     until,
+    report=print,
 ):
     url = f"{API_BASE}/act_{account_id}/insights"
 
@@ -336,46 +327,46 @@ def fetch_insights(
     all_data = []
     seen = set()
     while True:
-        result = meta_get(url, token, params)
+        result = meta_get(url, token, params, report)
         if not isinstance(result.get("data"), list):
-            raise ReportError("Meta API returned invalid data.")
+            raise ExportError("Meta API returned invalid data.")
         for item in result["data"]:
             validate_insight(item, breakdown, since, until)
         all_data.extend(result["data"])
         paging = result.get("paging", {})
         if not isinstance(paging, dict):
-            raise ReportError("Meta API returned invalid paging.")
+            raise ExportError("Meta API returned invalid paging.")
         if "next" not in paging:
             return all_data
         cursor = next_cursor(url, paging, params)
         if cursor in seen or token in cursor:
-            raise ReportError("Meta API returned an invalid or repeated cursor.")
+            raise ExportError("Meta API returned an invalid or repeated cursor.")
         seen.add(cursor)
         params["after"] = cursor
 
 
 def validate_insight(item, breakdown, since, until):
     if not isinstance(item, dict):
-        raise ReportError("Meta API returned an invalid row.")
+        raise ExportError("Meta API returned an invalid row.")
     keys = ["date_start", "campaign_name", "adset_name", "ad_name"]
     if breakdown:
         keys.append(breakdown)
     if any(not isinstance(item.get(key), str) or not item[key] for key in keys):
-        raise ReportError("Meta API returned an incomplete row.")
+        raise ExportError("Meta API returned an incomplete row.")
     text = item["date_start"]
     try:
         day = date.fromisoformat(text)
     except ValueError:
-        raise ReportError("Meta API returned an invalid date.") from None
+        raise ExportError("Meta API returned an invalid date.") from None
     if text != day.isoformat() or not since <= day <= until:
-        raise ReportError("Meta API returned an out-of-range date.")
+        raise ExportError("Meta API returned an out-of-range date.")
     actions = item.get("actions", [])
     if not isinstance(actions, list) or any(
         not isinstance(action, dict)
         or not isinstance(action.get("action_type"), str) or not action["action_type"]
         for action in actions
     ):
-        raise ReportError("Meta API returned invalid actions.")
+        raise ExportError("Meta API returned invalid actions.")
 
 
 def extract_purchase_cv(actions, hourly=False):
@@ -393,10 +384,10 @@ def extract_purchase_cv(actions, hourly=False):
                     raise ValueError
                 number = float(raw)
             except (ValueError, OverflowError):
-                raise ReportError("Meta API returned an invalid purchase count.") from None
+                raise ExportError("Meta API returned an invalid purchase count.") from None
             totals[window] += number
             if not math.isfinite(totals[window]) or number < 0:
-                raise ReportError("Meta API returned an invalid purchase count.")
+                raise ExportError("Meta API returned an invalid purchase count.")
             present.add(window)
 
     result = []
@@ -443,7 +434,7 @@ def build_row(scope, data):
     )
 
     return [
-        MEDIA_NAME,
+        "Meta",
         scope,
         month_value,
         day_value,
@@ -463,7 +454,7 @@ def build_row(scope, data):
 # カテゴリ別データ取得
 # ==========================================
 
-def collect_all_data(token, account_id, timezone):
+def collect_all_data(token, account_id, timezone, report=print):
     periods = get_periods(timezone)
 
     all_rows = []
@@ -474,12 +465,7 @@ def collect_all_data(token, account_id, timezone):
         else:
             start, end = periods["detail"]
 
-        logger.info(
-            "取得開始 scope=%s / %s ～ %s",
-            scope,
-            start,
-            end,
-        )
+        report('取得開始 scope=%s / %s ～ %s' % (scope, start, end,))
 
         # 月単位に分割してAPI取得
         ranges = get_month_ranges(start, end)
@@ -487,12 +473,7 @@ def collect_all_data(token, account_id, timezone):
         scope_rows = []
 
         for since, until in ranges:
-            logger.info(
-                "取得中 scope=%s / %s ～ %s",
-                scope,
-                since,
-                until,
-            )
+            report('取得中 scope=%s / %s ～ %s' % (scope, since, until,))
 
             records = fetch_insights(
                 token,
@@ -500,6 +481,7 @@ def collect_all_data(token, account_id, timezone):
                 scope,
                 since,
                 until,
+                report,
             )
 
             for record in records:
@@ -522,11 +504,7 @@ def collect_all_data(token, account_id, timezone):
             )
         )
 
-        logger.info(
-            "取得完了 scope=%s / %s行",
-            scope,
-            len(scope_rows),
-        )
+        report('取得完了 scope=%s / %s行' % (scope, len(scope_rows),))
 
         all_rows.extend(scope_rows)
 
@@ -565,7 +543,7 @@ def column_format(sheet_id, first, last, number_type, pattern):
     }}
 
 
-def write_to_sheet(spreadsheet, data_rows):
+def write_to_sheet(spreadsheet, data_rows, report=print):
     # Use one transaction for grid expansion, data, formatting and the receipt.
     rows = [HEADERS, *data_rows]
     height = max(len(rows), 1000)
@@ -574,7 +552,7 @@ def write_to_sheet(spreadsheet, data_rows):
         "sheets(properties(sheetId,title,gridProperties)),developerMetadata(metadataId,metadataKey)"
     })
     properties = [sheet["properties"] for sheet in metadata["sheets"]]
-    sheet = next((item for item in properties if item["title"] == SHEET_NAME), None)
+    sheet = next((item for item in properties if item["title"] == "gitreport"), None)
     commands = []
     if sheet is None:
         in_use = {item["sheetId"] for item in properties}
@@ -582,7 +560,7 @@ def write_to_sheet(spreadsheet, data_rows):
         while sheet_id in in_use:
             sheet_id += 1
         commands.append({"addSheet": {"properties": {
-            "sheetId": sheet_id, "title": SHEET_NAME,
+            "sheetId": sheet_id, "title": "gitreport",
             "gridProperties": {"rowCount": height, "columnCount": width, "frozenRowCount": 1},
         }}})
     else:
@@ -629,17 +607,17 @@ def write_to_sheet(spreadsheet, data_rows):
         try:
             state = spreadsheet.fetch_sheet_metadata(params={"fields": "developerMetadata(metadataKey,metadataValue)"})
         except Exception:
-            raise ReportError("Google Sheetsの書き込み結果を確認できませんでした。") from None
+            raise ExportError("Google Sheetsの書き込み結果を確認できませんでした。") from None
         if not any(
             entry.get("metadataKey") == PUBLICATION_KEY and entry.get("metadataValue") == receipt
             for entry in state.get("developerMetadata", [])
         ):
-            raise ReportError("Google Sheetsの書き込み完了を確認できませんでした。") from None
-    logger.info("gitreport出力完了 / データ%s行", len(data_rows))
+            raise ExportError("Google Sheetsの書き込み完了を確認できませんでした。") from None
+    report('gitreport出力完了 / データ%s行' % (len(data_rows),))
 
 
-def main():
-    logger.info("Meta広告レポート処理開始")
+def main(report=print):
+    report("Meta広告レポート処理開始")
 
     token, account_id, spreadsheet_id, service_account = (
         load_config()
@@ -649,6 +627,7 @@ def main():
     timezone = get_account_timezone(
         token,
         account_id,
+        report,
     )
 
     # 全カテゴリ取得
@@ -657,22 +636,37 @@ def main():
         token,
         account_id,
         timezone,
+        report,
     )
 
-    logger.info("全カテゴリ取得完了 / 合計%s行", len(rows))
+    report('全カテゴリ取得完了 / 合計%s行' % (len(rows),))
 
     spreadsheet = connect_sheet(spreadsheet_id, service_account)
-    write_to_sheet(spreadsheet, rows)
-    logger.info("すべての処理が正常に完了しました。")
+    write_to_sheet(spreadsheet, rows, report)
+    report("すべての処理が正常に完了しました。")
+
+
+def run_cli() -> int:
+    # Only report() can reach Actions. Suppress dependency logs, wire dumps,
+    # warnings and raw tracebacks, including direct writes to file descriptors.
+    with os.fdopen(os.dup(2), "w", buffering=1) as diagnostics:
+        with open(os.devnull, "w") as sink:
+            os.dup2(sink.fileno(), 1)
+            os.dup2(sink.fileno(), 2)
+
+        def report(message: str) -> None:
+            print(message, file=diagnostics, flush=True)
+
+        try:
+            main(report)
+        except ExportError as error:
+            report(str(error))
+            return 1
+        except Exception:
+            report("Export failed. See the last operation above.")
+            return 1
+    return 0
 
 
 if __name__ == "__main__":
-    # Do not allow dependency diagnostics to publish request URLs or payloads.
-    for name in ("requests", "urllib3", "gspread", "google", "google.auth"):
-        logging.getLogger(name).setLevel(logging.CRITICAL + 1)
-    try:
-        main()
-    except ReportError as error:
-        sys.exit(str(error))
-    except Exception:
-        sys.exit("レポート処理に失敗しました。設定またはGoogle Sheetsへのアクセスを確認してください。")
+    sys.exit(run_cli())
