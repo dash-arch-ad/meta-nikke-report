@@ -359,7 +359,6 @@ def validate_insight(item, breakdown, since, until, scope):
 
 def extract_purchase_cv(actions, hourly=False):
     totals = dict.fromkeys(ATTRIBUTION_WINDOWS, 0.0)
-    present = set()
     for action in actions:
         if action["action_type"] not in PURCHASE_ACTION_TYPES:
             continue
@@ -376,16 +375,11 @@ def extract_purchase_cv(actions, hourly=False):
             totals[window] += number
             if not math.isfinite(totals[window]) or number < 0:
                 raise ExportError("Meta API returned an invalid purchase count.")
-            present.add(window)
 
     result = []
     for window in ATTRIBUTION_WINDOWS:
         number = totals[window]
-        # Meta restricts off-Meta events by hour. Missing hourly values are unknown.
-        if hourly and window not in present:
-            result.append("")
-        else:
-            result.append(int(number) if number.is_integer() else number)
+        result.append(int(number) if number.is_integer() else number)
     return result
 
 
