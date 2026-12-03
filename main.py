@@ -26,7 +26,7 @@ API_BASE = f"https://graph.facebook.com/{API_VERSION}"
 SECRET_NAME = "APP_SECRET_JSON"
 SHEET_NAME = "gitreport"
 
-MEDIA_NAME = "Meta"
+MEDIA_NAME = "Facebook広告"
 
 # 標準ウェブサイト購入（Purchase）イベント
 PURCHASE_ACTION_TYPES = {
@@ -36,30 +36,22 @@ PURCHASE_ACTION_TYPES = {
 ATTRIBUTION_WINDOWS = ["1d_view", "7d_click"]
 
 HEADERS = [
-    "media",
-    "scope",
-    "month",
-    "day",
-    "campaign_name",
-    "adset_name",
-    "ad_name",
-    "gender",
-    "age",
-    "platform",
-    "hour",
-    "cv_view_1d",
-    "cv_click_7d",
+    "media", "scope", "month", "day", "hour",
+    "campaign_name", "adset_name", "ad_name",
+    "gender", "age", "platform", "cv_view_1d", "cv_click_7d",
 ]
 
-SCOPE_ORDER = [
-    "month",
-    "day",
-    "ad",
-    "gender",
-    "age",
-    "pf",
-    "hour",
-]
+SCOPE_ORDER = ["month", "day", "hour", "ad", "gender", "age", "pf"]
+
+GENDER_LABELS = {"male": "男性", "female": "女性", "unknown": "不明"}
+PLATFORM_LABELS = {
+    "facebook": "Facebook",
+    "instagram": "Instagram",
+    "audience_network": "Audience Network",
+    "threads": "Threads",
+    "messenger": "Messenger",
+    "uncategorized": "Uncategorized",
+}
 
 BREAKDOWNS = {
     "month": None,
@@ -71,8 +63,8 @@ BREAKDOWNS = {
     "hour": "hourly_stats_aggregated_by_advertiser_time_zone",
 }
 
-# 日別・時間帯別のみ日単位
-DAILY_SCOPES = {"day", "hour"}
+# 日別のみ日単位（時間帯別は月内で集計）
+DAILY_SCOPES = {"day"}
 
 # API取得設定
 REQUEST_TIMEOUT = 120
@@ -251,21 +243,12 @@ def get_month_ranges(start, end):
 
 
 def get_periods(timezone):
-    today = datetime.now(timezone).date()
-    yesterday = today - timedelta(days=1)
-
-    current_month = first_day_of_month(today)
-
-    # 当月を含めた直近12ヶ月
-    month_start = add_months(current_month, -11)
-
-    # 当月を含めた直近2ヶ月
-    detail_start = add_months(current_month, -1)
-
-    return {
-        "month": (month_start, yesterday),
-        "detail": (detail_start, yesterday),
-    }
+    start = date(2026, 10, 1)
+    # 固定期間内の確定済み日付のみ取得（当日除外は元の仕様を維持）
+    end = min(date(2026, 12, 31), datetime.now(timezone).date() - timedelta(days=1))
+    if end < start:
+        raise ExportError("取得対象期間がまだ開始していません。")
+    return {"month": (start, end), "detail": (start, end)}
 
 
 def to_sheet_date(value):
@@ -297,13 +280,14 @@ def fetch_insights(
 ):
     url = f"{API_BASE}/act_{account_id}/insights"
 
+    level = "ad" if scope == "ad" else "campaign"
+    dimension_fields = ["campaign_name"]
+    if scope == "ad":
+        dimension_fields.extend(["adset_name", "ad_name"])
+
     params = {
-        "level": "ad",
-        "fields": (
-            "date_start,date_stop,"
-            "campaign_name,adset_name,ad_name,"
-            "actions"
-        ),
+        "level": level,
+        "fields": ",".join(["date_start", "date_stop", *dimension_fields, "actions"]),
         "time_range": json.dumps({
             "since": since.isoformat(),
             "until": until.isoformat(),
@@ -316,7 +300,7 @@ def fetch_insights(
         "limit": PAGE_LIMIT,
     }
 
-    # 日別・時間帯別は1日ごとに集計
+    # 日別のみ1日ごと、それ以外は月単位で集計
     params["time_increment"] = (
         1 if scope in DAILY_SCOPES else "all_days"
     )
@@ -333,7 +317,7 @@ def fetch_insights(
         if not isinstance(result.get("data"), list):
             raise ExportError("Meta API returned invalid data.")
         for item in result["data"]:
-            validate_insight(item, breakdown, since, until)
+            validate_insight(item, breakdown, since, until, scope)
         all_data.extend(result["data"])
         paging = result.get("paging", {})
         if not isinstance(paging, dict):
@@ -347,10 +331,12 @@ def fetch_insights(
         params["after"] = cursor
 
 
-def validate_insight(item, breakdown, since, until):
+def validate_insight(item, breakdown, since, until, scope):
     if not isinstance(item, dict):
         raise ExportError("Meta API returned an invalid row.")
-    keys = ["date_start", "campaign_name", "adset_name", "ad_name"]
+    keys = ["date_start", "campaign_name"]
+    if scope == "ad":
+        keys.extend(["adset_name", "ad_name"])
     if breakdown:
         keys.append(breakdown)
     if any(not isinstance(item.get(key), str) or not item[key] for key in keys):
@@ -418,12 +404,12 @@ def build_row(scope, data):
 
     # ディメンション
     campaign_name = data.get("campaign_name", "")
-    adset_name = data.get("adset_name", "")
-    ad_name = data.get("ad_name", "")
+    adset_name = data.get("adset_name", "") if scope == "ad" else ""
+    ad_name = data.get("ad_name", "") if scope == "ad" else ""
 
-    gender = data.get("gender", "")
+    gender = GENDER_LABELS.get(data.get("gender"), "不明") if scope == "gender" else ""
     age = data.get("age", "")
-    platform = data.get("publisher_platform", "")
+    platform = PLATFORM_LABELS.get(data.get("publisher_platform"), "Uncategorized") if scope == "pf" else ""
 
     hour = data.get(
         "hourly_stats_aggregated_by_advertiser_time_zone",
@@ -440,13 +426,13 @@ def build_row(scope, data):
         scope,
         month_value,
         day_value,
+        hour,
         campaign_name,
         adset_name,
         ad_name,
         gender,
         age,
         platform,
-        hour,
         cv_view_1d,
         cv_click_7d,
     ]
