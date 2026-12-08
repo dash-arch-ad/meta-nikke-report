@@ -651,7 +651,6 @@ def write_to_sheet(spreadsheet, updates, report=print):
                 "fields": "userEnteredValue",
             }},
             column_format(sheet_id, 2, 4, "DATE", "yyyy-mm-dd"),
-            column_format(sheet_id, 9, 11, "NUMBER", "0.##"),
             column_format(sheet_id, 11, 12, "TEXT", "@"),
             {"repeatCell": {
                 "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1,
