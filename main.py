@@ -24,7 +24,7 @@ API_VERSION = "v27.0"
 API_BASE = f"https://graph.facebook.com/{API_VERSION}"
 
 SECRET_NAME = "APP_SECRET_JSON"
-CONFIG_SHEET = "campaign_config"
+CONFIG_SHEET = "設定"
 CONFIG_HEADERS = ["name", "start_date", "end_date", "sheet_name", "enabled"]
 UPDATE_GRACE_DAYS = 14
 
