@@ -460,6 +460,16 @@ def extract_purchase_cv(actions, hourly=False):
     return result
 
 
+def normalize_hour(value):
+    if type(value) is int and 0 <= value <= 23:
+        return value
+    if isinstance(value, str):
+        match = re.fullmatch(r"([01][0-9]|2[0-3]):00:00\s*-\s*([01][0-9]|2[0-3]):59:59", value)
+        if match and match.group(1) == match.group(2):
+            return int(match.group(1))
+    raise ExportError("Invalid hourly report value.")
+
+
 def build_row(scope, data):
     actual_date = date.fromisoformat(data["date_start"])
     month_value = to_sheet_date(first_day_of_month(actual_date)) if scope in {"month", "day"} else ""
@@ -474,7 +484,7 @@ def build_row(scope, data):
     cv_view_1d, cv_click7d = extract_purchase_cv(data.get("actions", []), hourly=(scope == "hour"))
     return [
         MEDIA_NAME, scope, month_value, day_value,
-        data.get(BREAKDOWNS["hour"], "") if scope == "hour" else "",
+        normalize_hour(data.get(BREAKDOWNS["hour"])) if scope == "hour" else "",
         data["campaign_name"],
         data.get("adset_name", "") if scope == "ad" else "",
         data.get("ad_name", "") if scope == "ad" else "",
@@ -484,7 +494,7 @@ def build_row(scope, data):
 
 def row_sort_key(row):
     return (SCOPE_ORDER.index(row[1]), row[2] if isinstance(row[2], int) else -1,
-            row[3] if isinstance(row[3], int) else -1, *map(str, row[4:9]), row[0], row[12])
+            row[3] if isinstance(row[3], int) else -1, row[4] if isinstance(row[4], int) else -1, *map(str, row[5:9]), row[0], row[12])
 
 
 def collect_campaign(token, account_id, campaign_id, start, end, report=print):
@@ -539,9 +549,10 @@ def collect_all_data(token, account_id, configs, today, report=print):
 GOOGLE_API_VERSION = "v26"
 GOOGLE_MEDIA = {"SEARCH": "Google検索", "DEMAND_GEN": "Googleデマジェン"}
 GOOGLE_GENDER = {"MALE": "男性", "FEMALE": "女性"}
-GOOGLE_AGE = {"AGE_RANGE_18_24": "18-24", "AGE_RANGE_25_34": "25-34",
-              "AGE_RANGE_35_44": "35-44", "AGE_RANGE_45_54": "45-54",
-              "AGE_RANGE_55_64": "55-64", "AGE_RANGE_65_UP": "65+"}
+GOOGLE_AGE = {"AGE_RANGE_18_24": "18_24", "AGE_RANGE_25_34": "25_34",
+              "AGE_RANGE_35_44": "35_44", "AGE_RANGE_45_54": "45_54",
+              "AGE_RANGE_55_64": "55_64", "AGE_RANGE_65_UP": "65_UP",
+              "AGE_RANGE_UNDETERMINED": "UNDETERMINED"}
 GOOGLE_NETWORK = {"SEARCH": "Google検索", "SEARCH_PARTNERS": "検索パートナー",
                   "CONTENT": "ディスプレイ", "YOUTUBE": "YouTube",
                   "YOUTUBE_SEARCH": "YouTube検索", "YOUTUBE_WATCH": "YouTube",
@@ -693,7 +704,7 @@ def google_campaign_rows(api, cid, media, start, end, report=print):
                     h = seg.get("hour", 0)
                     if type(h) is not int or not 0 <= h <= 23:
                         raise ValueError
-                    hour = f"{h:02d}:00:00 - {h:02d}:59:59"
+                    hour = h
                 elif scope == "ad":
                     ag, a = item["adGroup"], item["adGroupAd"]["ad"]
                     group, ad = ag["name"], a.get("name") or a["id"]
@@ -701,7 +712,7 @@ def google_campaign_rows(api, cid, media, start, end, report=print):
                 elif scope == "gender":
                     audience = GOOGLE_GENDER.get(item["adGroupCriterion"]["gender"]["type"], "不明")
                 elif scope == "age":
-                    audience = GOOGLE_AGE.get(item["adGroupCriterion"]["ageRange"]["type"], "不明")
+                    audience = GOOGLE_AGE.get(item["adGroupCriterion"]["ageRange"]["type"], "UNDETERMINED")
                 elif scope == "pf":
                     network = seg.get("adNetworkType", "UNKNOWN")
                     audience = GOOGLE_NETWORK.get(network, network)
@@ -848,6 +859,9 @@ def write_to_sheet(spreadsheet, updates, report=print):
         data_rows = [r for r in old_rows if report_key(r) not in replacements]
         for new_rows in replacements.values():
             data_rows.extend(new_rows)
+        for row in data_rows:
+            if row[1] == "hour":
+                row[4] = normalize_hour(row[4])
         data_rows.sort(key=row_sort_key)
         rows = [HEADERS, *data_rows]
         height, width = max(len(rows), 2), len(HEADERS)
