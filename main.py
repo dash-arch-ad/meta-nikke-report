@@ -28,7 +28,7 @@ CONFIG_SHEET = "設定"
 CONFIG_HEADERS = ["name", "start_date", "end_date", "sheet_name", "enabled"]
 UPDATE_GRACE_DAYS = 14
 
-MEDIA_NAME = "Facebook広告"
+MEDIA_NAME = "FB"
 
 # 標準ウェブサイト購入（Purchase）イベント
 PURCHASE_ACTION_TYPES = {
