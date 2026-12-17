@@ -39,11 +39,16 @@ ATTRIBUTION_WINDOWS = ["1d_view", "7d_click"]
 HEADERS = [
     "media", "scope", "month", "day", "hour",
     "campaign_name", "adset_name", "ad_name", "audience", "asset", "asset_type",
-    "cv_view_1d", "cv_click7d", "all_cv_CTAボタンクリック",
-    "all_cv_体験申込完了", "spend_fee", "impressions", "clicks",
+    "cv_view_1d", "cv_click7d", "all_cv_プロ採用CTAクリック",
+    "all_cv_全店_問い合わせ", "spend_fee", "impressions", "clicks",
 ]
 
-GOOGLE_CONVERSION_ACTIONS = ("CTAボタンクリック", "体験申込完了")
+GOOGLE_CONVERSION_ACTIONS = ("プロ採用CTAクリック", "全店_問い合わせ")
+
+# 前回のテスト出力だけは同じ18列のまま安全に上書きできる。
+PREVIOUS_HEADERS = HEADERS[:13] + [
+    "all_cv_CTAボタンクリック", "all_cv_体験申込完了",
+] + HEADERS[15:]
 
 META_SCOPES = ["month", "day", "hour", "ad", "gender", "age", "pf"]
 SCOPE_ORDER = [*META_SCOPES, "asset"]
@@ -553,7 +558,7 @@ GOOGLE_DEFINITIONS = {
     "pf": ("campaign", "segments.ad_network_type"),
     "asset": ("ad_group_ad_asset_view",
               "ad_group.id, ad_group.name, ad_group_ad.ad.id, ad_group_ad.ad.name, "
-              "ad_group_ad_asset_view.asset, ad_group_ad_asset_view.field_type"),
+              "ad_group_ad_asset_view.asset, ad_group_ad_asset_view.field_type, segments.date"),
 }
 
 
@@ -613,6 +618,11 @@ def google_dimensions(item, scope, start, end):
             raise ValueError
         identity = (valid_id(ag["id"]), valid_id(a["id"]))
         if scope == "asset":
+            # 日別に実績を取得するが、集計キーには日付を入れない。
+            # 当月全体のアセット別実績を1行にまとめる。
+            d = date.fromisoformat(seg["date"])
+            if not start <= d <= end:
+                raise ValueError
             view = item["adGroupAdAssetView"]
             resource = view["asset"]
             match = re.fullmatch(r"customers/[0-9]+/assets/([0-9]+)", resource)
@@ -674,48 +684,83 @@ def collect_google_data(api, start, end, report=print):
         suffix = (f" FROM {resource} WHERE "
                   "campaign.advertising_channel_type IN ('SEARCH','DEMAND_GEN') "
                   f"AND segments.date BETWEEN '{start.isoformat()}' AND '{end.isoformat()}'")
+        # CV内訳の取得と配信指標の取得を分離し、費用の二重集計を防ぐ。
+        # アセットのみ segments.date をSELECTにも含めて日別に取得する。
         delivery_query = prefix + "metrics.cost_micros, metrics.impressions, metrics.clicks" + suffix
         cv_query = prefix + "segments.conversion_action_name, metrics.all_conversions" + suffix
         grouped = {}
+        diagnostics = {media: {"delivery_rows": 0, "delivery_nonzero": 0,
+                               "cv_rows": 0, "matched_cv_rows": [0, 0],
+                               "zero_groups": 0, "output_rows": 0, "no_asset_content": 0}
+                       for media in GOOGLE_MEDIA.values()}
         for query, is_cv in ((delivery_query, False), (cv_query, True)):
             for item in api.search(query):
                 try:
                     key = google_dimensions(item, scope, start, end)
                     metrics = item.get("metrics", {})
-                    # CTA, reservation, cost micros, impressions, clicks
+                    if not isinstance(metrics, dict):
+                        raise ValueError
+                    stats = diagnostics[key[2][0]]
+                    # 採用CTA、問い合わせ、費用（micros）、インプ、クリック
                     totals = grouped.setdefault(key, [0.0, 0.0, 0, 0, 0])
                     if is_cv:
                         action = item.get("segments", {}).get("conversionActionName")
                         if not isinstance(action, str) or not action:
                             raise ValueError
                         count = decimal_metric(metrics.get("allConversions", 0))
+                        stats["cv_rows"] += 1
                         if action in GOOGLE_CONVERSION_ACTIONS:
                             index = GOOGLE_CONVERSION_ACTIONS.index(action)
+                            stats["matched_cv_rows"][index] += 1
                             totals[index] += count
                             if not math.isfinite(totals[index]):
                                 raise ValueError
                     else:
-                        totals[2] += integer_metric(metrics.get("costMicros", 0))
-                        totals[3] += integer_metric(metrics.get("impressions", 0))
-                        totals[4] += integer_metric(metrics.get("clicks", 0))
+                        delivery = [
+                            integer_metric(metrics.get("costMicros", 0)),
+                            integer_metric(metrics.get("impressions", 0)),
+                            integer_metric(metrics.get("clicks", 0)),
+                        ]
+                        stats["delivery_rows"] += 1
+                        stats["delivery_nonzero"] += int(any(delivery))
+                        for i, value in enumerate(delivery, 2):
+                            totals[i] += value
                 except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
                     raise ExportError("Google Ads API returned invalid report data.") from None
-        assets = asset_contents(api, [k[2][9] for k in grouped]) if scope == "asset" else {}
-        skipped = 0
-        for (_, _, dims), totals in grouped.items():
+        # 集計期間中に実績のないエンティティを除外する。
+        # 現在の配信ステータスだけでは除外しない（過去の実績を維持するため）。
+        nonzero = {}
+        for key, totals in grouped.items():
+            if any(value != 0 for value in totals):
+                nonzero[key] = totals
+            else:
+                diagnostics[key[2][0]]["zero_groups"] += 1
+        assets = asset_contents(api, [k[2][9] for k in nonzero]) if scope == "asset" else {}
+        for (_, _, dims), totals in nonzero.items():
             values = list(dims)
+            stats = diagnostics[dims[0]]
             if scope == "asset":
                 values[9] = assets.get(dims[9], "")
                 if not values[9]:
-                    # Other asset formats (e.g. carousel card container) have no
-                    # direct text, image URL or YouTube ID in the selected fields.
-                    skipped += 1
+                    # テキスト・画像・動画URLのないタイプは既存仕様どおり対象外。
+                    stats["no_asset_content"] += 1
                     continue
             cv = [int(v) if v.is_integer() else v for v in totals[:2]]
             spend_fee = totals[2] / 1_000_000 / SPEND_DIVISOR
             rows.append([*values, "", "", *cv, spend_fee, totals[3], totals[4]])
-        if skipped:
-            report("Asset rows skipped (no text/image/video URL): %d" % skipped)
+            stats["output_rows"] += 1
+        # API応答の生データ、アカウントID、キャンペーン名、実績値は出さない。
+        # 指標の有無を行数だけで判別できるようにする。
+        for channel, media in GOOGLE_MEDIA.items():
+            stats = diagnostics[media]
+            report("Google %s scope=%s delivery_rows=%d delivery_nonzero=%d "
+                   "cv_rows=%d matched_cta_rows=%d matched_inquiry_rows=%d "
+                   "zero_groups_removed=%d no_asset_content=%d output_rows=%d" %
+                   (channel, scope, stats["delivery_rows"], stats["delivery_nonzero"],
+                    stats["cv_rows"], *stats["matched_cv_rows"], stats["zero_groups"],
+                    stats["no_asset_content"], stats["output_rows"]))
+            if scope == "asset" and stats["delivery_nonzero"] == 0:
+                report("Google %s asset: no nonzero delivery metrics returned for the period." % channel)
     return rows
 
 
@@ -758,7 +803,7 @@ def validate_destination(spreadsheet, title, grid_width):
     }).get("values", [])
     if not values:
         return
-    if values[0] != HEADERS:
+    if values[0] not in (HEADERS, PREVIOUS_HEADERS):
         raise ExportError("gitreport header mismatch. Back up existing data and use an empty sheet.")
     for row in values[1:]:
         if not row or all(v == "" for v in row):
