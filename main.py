@@ -40,8 +40,11 @@ ATTRIBUTION_WINDOWS = ["1d_view", "7d_click"]
 HEADERS = [
     "media", "scope", "month", "day", "hour",
     "campaign_name", "adset_name", "ad_name",
-    "audience", "cv_view_1d", "cv_click7d", "CV", "campaign_id",
+    "audience", "cv_view_1d", "cv_click7d",
+    "all_cv_CTAボタンクリック", "all_cv_体験申込完了", "campaign_id",
 ]
+
+GOOGLE_CONVERSION_ACTIONS = ("CTAボタンクリック", "体験申込完了")
 
 SCOPE_ORDER = ["month", "day", "hour", "ad", "gender", "age", "pf"]
 
@@ -488,13 +491,13 @@ def build_row(scope, data):
         data["campaign_name"],
         data.get("adset_name", "") if scope == "ad" else "",
         data.get("ad_name", "") if scope == "ad" else "",
-        audience, cv_view_1d, cv_click7d, "", data["campaign_id"],
+        audience, cv_view_1d, cv_click7d, "", "", data["campaign_id"],
     ]
 
 
 def row_sort_key(row):
     return (SCOPE_ORDER.index(row[1]), row[2] if isinstance(row[2], int) else -1,
-            row[3] if isinstance(row[3], int) else -1, row[4] if isinstance(row[4], int) else -1, *map(str, row[5:9]), row[0], row[12])
+            row[3] if isinstance(row[3], int) else -1, row[4] if isinstance(row[4], int) else -1, *map(str, row[5:9]), row[0], row[13])
 
 
 def collect_campaign(token, account_id, campaign_id, start, end, report=print):
@@ -682,7 +685,7 @@ def google_campaign_rows(api, cid, media, start, end, report=print):
     for scope in SCOPE_ORDER:
         report("Google Ads acquisition scope=%s" % scope)
         resource, fields = definitions[scope]
-        query = (f"SELECT campaign.id, campaign.name, {fields}, metrics.conversions FROM {resource} "
+        query = (f"SELECT campaign.id, campaign.name, {fields}, segments.conversion_action_name, metrics.all_conversions FROM {resource} "
                  f"WHERE campaign.id = {cid} AND segments.date BETWEEN '{start.isoformat()}' AND '{end.isoformat()}'")
         grouped = {}
         for item in api.search(query):
@@ -716,7 +719,10 @@ def google_campaign_rows(api, cid, media, start, end, report=print):
                 elif scope == "pf":
                     network = seg.get("adNetworkType", "UNKNOWN")
                     audience = GOOGLE_NETWORK.get(network, network)
-                raw = item.get("metrics", {}).get("conversions", 0)
+                action_name = seg.get("conversionActionName")
+                if not isinstance(action_name, str) or not action_name:
+                    raise ValueError
+                raw = item.get("metrics", {}).get("allConversions", 0)
                 if type(raw) not in (int, float, str):
                     raise ValueError
                 cv = float(raw)
@@ -726,11 +732,15 @@ def google_campaign_rows(api, cid, media, start, end, report=print):
                 raise ExportError("Google Ads API returned invalid report data.") from None
             key = (media, scope, month, day, hour, c["name"], group, ad, audience)
             key_id = (key, identity)
-            grouped[key_id] = grouped.get(key_id, 0.0) + cv
-            if not math.isfinite(grouped[key_id]):
-                raise ExportError("Google Ads conversion total is invalid.")
-        for (key, _), cv in grouped.items():
-            rows.append([*key, "", "", int(cv) if cv.is_integer() else cv, cid])
+            totals = grouped.setdefault(key_id, [0.0] * len(GOOGLE_CONVERSION_ACTIONS))
+            if action_name in GOOGLE_CONVERSION_ACTIONS:
+                index = GOOGLE_CONVERSION_ACTIONS.index(action_name)
+                totals[index] += cv
+                if not math.isfinite(totals[index]):
+                    raise ExportError("Google Ads conversion total is invalid.")
+        for (key, _), totals in grouped.items():
+            values = [int(cv) if cv.is_integer() else cv for cv in totals]
+            rows.append([*key, "", "", *values, cid])
     return rows
 
 
@@ -799,17 +809,20 @@ def column_format(sheet_id, first, last, number_type, pattern):
 
 def report_key(row):
     media = MEDIA_NAME if row[0] in {MEDIA_NAME, "Facebook広告"} else row[0]
-    return (media, row[12])
+    return (media, row[13])
 
 
 def existing_report_rows(spreadsheet, title, grid_width):
-    owned_range = "A:M" if grid_width >= 13 else "A:L" if grid_width == 12 else "A:" + chr(64 + grid_width)
+    owned_range = "A:" + chr(64 + min(grid_width, len(HEADERS)))
     values = spreadsheet.values_get(sheet_range(title, owned_range), params={
         "valueRenderOption": "UNFORMATTED_VALUE", "dateTimeRenderOption": "SERIAL_NUMBER",
     }).get("values", [])
     if not values:
         return [], False
-    legacy = values[0] == HEADERS[:11] + HEADERS[12:]
+    # Accept the previous FB-only and FB/Google schemas.
+    legacy = 12 if values[0] == HEADERS[:11] + ["campaign_id"] else (
+        13 if values[0] == HEADERS[:11] + ["CV", "campaign_id"] else 0
+    )
     if not legacy and values[0] != HEADERS:
         raise ExportError("Destination sheet has an incompatible header; existing data retained.")
     formulas = spreadsheet.values_get(sheet_range(title, owned_range), params={
@@ -822,11 +835,13 @@ def existing_report_rows(spreadsheet, title, grid_width):
         if not row or all(v == "" for v in row):
             continue
         if legacy:
-            if len(row) != 12:
+            if len(row) != legacy:
                 raise ExportError("Destination legacy report contains incompatible data; existing data retained.")
-            row = row[:11] + [""] + row[11:]
+            # The old total CV cannot be attributed to either action.
+            # Leave both action values blank for retained legacy rows.
+            row = row[:11] + ["", ""] + [row[-1]]
         if (len(row) != len(HEADERS) or row[0] not in {MEDIA_NAME, "Facebook広告", *GOOGLE_MEDIA.values()} or row[1] not in SCOPE_ORDER
-                or not isinstance(row[12], str) or not re.fullmatch(r"[0-9]+", row[12])):
+                or not isinstance(row[13], str) or not re.fullmatch(r"[0-9]+", row[13])):
             raise ExportError("Destination report contains incompatible data; existing data retained.")
         for i in (2, 3):
             if row[i] != "":
@@ -890,9 +905,9 @@ def write_to_sheet(spreadsheet, updates, report=print):
                     "fields": "gridProperties.frozenRowCount",
                 }})
         if legacy:
-            # L was campaign_id (TEXT); clear only the inherited number format.
+            # Clear the inherited TEXT format on the former campaign_id column.
             commands.append({"repeatCell": {
-                "range": {"sheetId": sheet_id, "startColumnIndex": 11, "endColumnIndex": 12},
+                "range": {"sheetId": sheet_id, "startColumnIndex": legacy - 1, "endColumnIndex": legacy},
                 "cell": {}, "fields": "userEnteredFormat.numberFormat",
             }})
         commands.extend([
@@ -902,7 +917,7 @@ def write_to_sheet(spreadsheet, updates, report=print):
                 "fields": "userEnteredValue",
             }},
             column_format(sheet_id, 2, 4, "DATE", "yyyy-mm-dd"),
-            column_format(sheet_id, 12, 13, "TEXT", "@"),
+            column_format(sheet_id, 13, 14, "TEXT", "@"),
             {"repeatCell": {
                 "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1,
                           "startColumnIndex": 9, "endColumnIndex": 11},
