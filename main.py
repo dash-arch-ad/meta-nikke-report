@@ -875,6 +875,14 @@ def decimal_metric(value):
     return result
 
 
+def subtract_view_through(all_cv, view_cv):
+    # Preserve fractional attribution credits, and do not hide a negative result.
+    result = decimal_metric(all_cv) - decimal_metric(view_cv)
+    if not math.isfinite(result):
+        raise ExportError("Google Ads conversion difference is invalid.")
+    return int(result) if result.is_integer() else result
+
+
 def valid_id(value):
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value):
         raise ValueError
@@ -980,8 +988,9 @@ def google_campaign_rows(api, cid, media, start, end, report=print, report_level
             cv1, cv2, cost_micros, impressions, clicks, video_views, cv_view = totals
             fee = cost_micros / 1_000_000 / 0.4
             cv1, cv2, fee = (int(x) if x.is_integer() else x for x in (cv1, cv2, fee))
-            # cv_click intentionally preserves the previous all_conversions metric.
-            rows.append([*dimensions, fee, impressions, clicks, cv1, cv_view, cv2, video_views])
+            # Non-view-through all conversions; engaged-view conversions may remain.
+            cv_click = subtract_view_through(cv2, cv_view)
+            rows.append([*dimensions, fee, impressions, clicks, cv1, cv_view, cv_click, video_views])
     return rows
 
 
@@ -1029,6 +1038,8 @@ def connect_sheet(spreadsheet_id, service_account):
 
 PUBLICATION_KEY = "meta_nikke_gitreport_publication"
 IDENTITY_KEY = "gitreport_campaign_identity_v1"
+GOOGLE_CV_CLICK_KEY = "gitreport_google_cv_click_definition"
+GOOGLE_CV_CLICK_VERSION = "all_minus_view_v1"
 
 
 def raw_cell(value):
@@ -1067,7 +1078,7 @@ def destination_scopes(title):
     return META_SCOPES if title.endswith("FB") else GOOGLE_SCOPES
 
 
-def existing_report_rows(spreadsheet, title, grid_width):
+def existing_report_rows(spreadsheet, title, grid_width, google_click_migrated=False):
     headers = destination_headers(title)
     max_width = max(len(headers), len(LEGACY_HEADERS))
     owned_range = "A:" + chr(64 + min(grid_width, max_width))
@@ -1112,7 +1123,8 @@ def existing_report_rows(spreadsheet, title, grid_width):
             old_values = dict(zip(old_header, row))
             old_values["matchtype"] = GOOGLE_MATCH_TYPES.get(old_values["matchtype"], old_values["matchtype"])
             old_values["m_cv"] = old_values.get("all_cv_CTAボタンクリック", "")
-            old_values["cv_click"] = old_values.get("all_cv_体験申込完了", "")
+            # Older schemas lack the view-through value; a true difference is unknown.
+            old_values["cv_click"] = ""
             # Uncollected historical fields, such as view-through CV, remain blank.
             row = [old_values.get(h, "") for h in GOOGLE_HEADERS]
         elif previous_meta:
@@ -1132,8 +1144,20 @@ def existing_report_rows(spreadsheet, title, grid_width):
                     continue
                 old_values = dict(zip(old_header, row))
                 old_values["m_cv"] = old_values.get("all_cv_CTAボタンクリック", "")
-                old_values["cv_click"] = old_values.get("all_cv_体験申込完了", "")
+                old_values["cv_click"] = ""
                 row = [old_values.get(h, "") for h in GOOGLE_HEADERS]
+        elif title.endswith("G") and not google_click_migrated:
+            # The immediately preceding schema had identical headers but used all CV.
+            # Migrate retained rows once; missing history stays blank.
+            view_index = GOOGLE_HEADERS.index("cv_view")
+            click_index = GOOGLE_HEADERS.index("cv_click")
+            if row[view_index] == "" or row[click_index] == "":
+                row[click_index] = ""
+            else:
+                try:
+                    row[click_index] = subtract_view_through(row[click_index], row[view_index])
+                except (TypeError, ValueError, OverflowError):
+                    raise ExportError("Existing Google conversion values are invalid.") from None
         for i in (2, 3):
             if row[i] != "":
                 if type(row[i]) not in (int, float) or row[i] != int(row[i]):
@@ -1184,10 +1208,16 @@ def write_to_sheet(spreadsheet, updates, report=print):
         if sheet is None and any(t.casefold() == title.casefold() for t in by_title):
             raise ExportError("Destination sheet name conflicts with an existing sheet.")
         headers = destination_headers(title)
-        old_rows, legacy = existing_report_rows(spreadsheet, title, sheet["gridProperties"]["columnCount"]) if sheet is not None else ([], 0)
+        identity_entries = sheet_metadata.get(title, [])
+        click_migrated = any(
+            e.get("metadataKey") == GOOGLE_CV_CLICK_KEY and e.get("metadataValue") == GOOGLE_CV_CLICK_VERSION
+            for e in identity_entries
+        )
+        old_rows, legacy = existing_report_rows(
+            spreadsheet, title, sheet["gridProperties"]["columnCount"], click_migrated
+        ) if sheet is not None else ([], 0)
         # Campaign IDs stay internal (sheet-level developer metadata, not cells).
         # This permits safe replacement even when a campaign is renamed.
-        identity_entries = sheet_metadata.get(title, [])
         old_identities = campaign_identity_map(identity_entries, title)
         replacement_names = {}
         for key, new_rows in replacements.items():
@@ -1261,6 +1291,18 @@ def write_to_sheet(spreadsheet, updates, report=print):
             commands.append({"createDeveloperMetadata": {"developerMetadata": {
                 "metadataKey": IDENTITY_KEY,
                 "metadataValue": json.dumps([media, name, cid], ensure_ascii=False, separators=(",", ":")),
+                "location": {"sheetId": sheet_id}, "visibility": "DOCUMENT",
+            }}})
+        if title.endswith("G") and not click_migrated:
+            # Commit the definition marker and report cells in the same atomic write.
+            for entry in identity_entries:
+                if entry.get("metadataKey") == GOOGLE_CV_CLICK_KEY:
+                    commands.append({"deleteDeveloperMetadata": {
+                        "dataFilter": {"developerMetadataLookup": {"metadataId": entry["metadataId"]}},
+                    }})
+            commands.append({"createDeveloperMetadata": {"developerMetadata": {
+                "metadataKey": GOOGLE_CV_CLICK_KEY,
+                "metadataValue": GOOGLE_CV_CLICK_VERSION,
                 "location": {"sheetId": sheet_id}, "visibility": "DOCUMENT",
             }}})
         if legacy:
