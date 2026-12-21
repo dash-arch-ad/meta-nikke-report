@@ -722,7 +722,33 @@ def collect_all_data(token, account_id, configs, today, report=print):
 # Google Ads API (REST / OAuth 2.0)
 # ==========================================
 GOOGLE_API_VERSION = "v26"
-GOOGLE_MEDIA = {"SEARCH": "Google検索", "DEMAND_GEN": "Googleデマジェン"}
+# Campaign-level channel, not the network on which the impression occurred.
+# Do not restrict discovery to these known enum values.
+GOOGLE_MEDIA = {
+    "SEARCH": "Google検索",
+    "DISPLAY": "Googleディスプレイ",
+    "PERFORMANCE_MAX": "P-MAX",
+    "DEMAND_GEN": "Googleデマジェン",
+    "VIDEO": "YouTube",
+    "SHOPPING": "Googleショッピング",
+    "MULTI_CHANNEL": "Googleアプリ",
+    "HOTEL": "Googleホテル",
+    "SMART": "Googleスマート",
+    "LOCAL": "Googleローカル",
+    "LOCAL_SERVICES": "Googleローカルサービス",
+    "TRAVEL": "Googleトラベル",
+    "UNKNOWN": "Googleその他",
+    "UNSPECIFIED": "Googleその他",
+}
+GOOGLE_OTHER_MEDIA = GOOGLE_MEDIA["UNKNOWN"]
+# P-MAX has asset groups, not ad groups; Local Services does not support
+# ad-group resources. For unknown (including future) channels, default to
+# campaign reports rather than assuming an ad-group structure.
+GOOGLE_CAMPAIGN_ONLY_MEDIA = {
+    GOOGLE_MEDIA["PERFORMANCE_MAX"],
+    GOOGLE_MEDIA["LOCAL_SERVICES"],
+    GOOGLE_OTHER_MEDIA,
+}
 GOOGLE_GENDER = {"MALE": "男性", "FEMALE": "女性"}
 GOOGLE_AGE = {"AGE_RANGE_18_24": "18_24", "AGE_RANGE_25_34": "25_34",
               "AGE_RANGE_35_44": "35_44", "AGE_RANGE_45_54": "45_54",
@@ -829,14 +855,18 @@ class GoogleAdsREST:
 
     def campaigns(self):
         rows = self.search("SELECT campaign.id, campaign.name, campaign.advertising_channel_type "
-                           "FROM campaign WHERE campaign.advertising_channel_type IN ('SEARCH','DEMAND_GEN')")
+                           "FROM campaign")
         campaigns = {}
         for row in rows:
             c = row.get("campaign", {})
             cid, name, channel = c.get("id"), c.get("name"), c.get("advertisingChannelType")
-            if not isinstance(cid, str) or not re.fullmatch(r"[0-9]+", cid) or not isinstance(name, str) or not name or channel not in GOOGLE_MEDIA:
+            if (not isinstance(cid, str) or not re.fullmatch(r"[0-9]+", cid)
+                    or not isinstance(name, str) or not name
+                    or (channel is not None and not isinstance(channel, str))):
                 raise ExportError("Google Ads API returned an invalid campaign.")
-            spec = (name, GOOGLE_MEDIA[channel])
+            # Protobuf may omit an unspecified channel. Preserve the campaign
+            # and use the same fallback for a new enum not yet in our mapping.
+            spec = (name, GOOGLE_MEDIA.get(channel, GOOGLE_OTHER_MEDIA))
             if cid in campaigns and campaigns[cid] != spec:
                 raise ExportError("Google Ads API returned inconsistent campaigns.")
             campaigns[cid] = spec
@@ -937,7 +967,16 @@ def google_dimensions(item, cid, media, scope, start, end, report_level="campaig
 
 def google_campaign_rows(api, cid, media, start, end, report=print, report_level="campaign"):
     rows = []
+    campaign_only = media in GOOGLE_CAMPAIGN_ONLY_MEDIA
+    if campaign_only:
+        if report_level == "adset":
+            report("Google Ads campaign-level reporting used for this channel.")
+        report_level = "campaign"
     for scope in GOOGLE_SCOPES:
+        # These demographic/keyword resources are based on standard ad groups.
+        # Do not fabricate rows for unsupported dimensions.
+        if campaign_only and scope not in {"month", "day", "hour"}:
+            continue
         if scope == "keyword" and media != GOOGLE_MEDIA["SEARCH"]:
             continue
         report("Google Ads acquisition scope=%s" % scope)
@@ -951,6 +990,10 @@ def google_campaign_rows(api, cid, media, start, end, report=print, report_level
         prefix = f"SELECT campaign.id, campaign.name, {fields}, "
         suffix = (f" FROM {resource} WHERE campaign.id = {cid} "
                   f"AND segments.date BETWEEN '{start.isoformat()}' AND '{end.isoformat()}'")
+        if media == GOOGLE_MEDIA["PERFORMANCE_MAX"]:
+            # Google's P-MAX reporting guide specifies the channel condition
+            # for its campaign-level queries. Discovery still covers ALL types.
+            suffix += " AND campaign.advertising_channel_type = 'PERFORMANCE_MAX'"
         if scope == "keyword":
             suffix += " AND ad_group_criterion.negative = FALSE"
         # Conversion segments and delivery metrics must be queried separately.
