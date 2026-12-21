@@ -329,8 +329,8 @@ def read_campaign_config(spreadsheet):
         level = level.strip().lower() if isinstance(level, str) else None
         if level == "":
             level = "campaign"
-        if level not in {"campaign", "adset"} or (suffix == "G" and level != "campaign"):
-            raise ExportError("設定シート: level must be campaign or adset (Google: campaign only).")
+        if level not in {"campaign", "adset"}:
+            raise ExportError("設定シート: level must be campaign or adset.")
         start, end = config_date(start), config_date(end)
         if start > end:
             raise ExportError("設定シート: contains a reversed date range.")
@@ -803,12 +803,18 @@ def valid_id(value):
     return value
 
 
-def google_dimensions(item, cid, media, scope, start, end):
+def google_dimensions(item, cid, media, scope, start, end, report_level="campaign"):
     c, seg = item["campaign"], item.get("segments", {})
     if c["id"] != cid or not isinstance(c["name"], str) or not c["name"]:
         raise ValueError
     month = day = hour = group = keyword = matchtype = audience = ""
     identity = ()
+    if report_level == "adset" and scope != "keyword":
+        ag = item["adGroup"]
+        group = ag["name"]
+        if not isinstance(group, str) or not group:
+            raise ValueError
+        identity = (valid_id(ag["id"]),)
     if scope in {"month", "day"}:
         d = date.fromisoformat(seg["month" if scope == "month" else "date"])
         if scope == "day" and not start <= d <= end:
@@ -843,13 +849,19 @@ def google_dimensions(item, cid, media, scope, start, end):
     return (identity, tuple(dims[name] for name in GOOGLE_HEADERS if name in dims))
 
 
-def google_campaign_rows(api, cid, media, start, end, report=print):
+def google_campaign_rows(api, cid, media, start, end, report=print, report_level="campaign"):
     rows = []
     for scope in GOOGLE_SCOPES:
         if scope == "keyword" and media != GOOGLE_MEDIA["SEARCH"]:
             continue
         report("Google Ads acquisition scope=%s" % scope)
         resource, fields = GOOGLE_DEFINITIONS[scope]
+        if report_level == "adset" and scope != "keyword":
+            # Date/hour reports use ad_group; demographic views already have
+            # ad-group granularity and expose ad_group attributes.
+            if resource == "campaign":
+                resource = "ad_group"
+            fields += ", ad_group.id, ad_group.name"
         prefix = f"SELECT campaign.id, campaign.name, {fields}, "
         suffix = (f" FROM {resource} WHERE campaign.id = {cid} "
                   f"AND segments.date BETWEEN '{start.isoformat()}' AND '{end.isoformat()}'")
@@ -862,7 +874,7 @@ def google_campaign_rows(api, cid, media, start, end, report=print):
         for query, is_cv in ((delivery_query, False), (cv_query, True)):
             for item in api.search(query):
                 try:
-                    key = google_dimensions(item, cid, media, scope, start, end)
+                    key = google_dimensions(item, cid, media, scope, start, end, report_level)
                     metrics = item.get("metrics", {})
                     if not isinstance(metrics, dict):
                         raise ValueError
@@ -906,13 +918,13 @@ def collect_google_data(api, configs, today, report=print):
             if key in names and names[key] != cid:
                 raise ExportError("Duplicate Google campaign names in one destination; existing data retained.")
             names[key] = cid
-            jobs[(title, media, cid)] = (start, end)
+            jobs[(title, media, cid)] = (start, end, level)
     updates, cache = {}, {}
-    for (title, media, cid), (start, end) in jobs.items():
+    for (title, media, cid), (start, end, level) in jobs.items():
         until = min(end, today - timedelta(days=1))
-        key = (media, cid, start, until)
+        key = (media, cid, start, until, level)
         if key not in cache:
-            cache[key] = google_campaign_rows(api, cid, media, start, until, report)
+            cache[key] = google_campaign_rows(api, cid, media, start, until, report, level)
         if cache[key]:
             updates.setdefault(title, {})[(media, cid)] = cache[key]
         else:
