@@ -51,7 +51,7 @@ META_DELIVERY_HEADERS = [
     "cv_view_1d", "cv_click7d", "video_views",
 ]
 META_HEADERS = META_DELIVERY_HEADERS[:12] + ["m_cv"] + META_DELIVERY_HEADERS[12:]
-GOOGLE_CONVERSION_ACTIONS = ("Store visits", "全店_問い合わせ")
+GOOGLE_CONVERSION_ACTIONS = ("CTAボタンクリック", "体験申込完了")
 # Previous Google-only schema, recognized for a safe in-place upgrade.
 GOOGLE_PREVIOUS_HEADERS = [
     "media", "scope", "month", "day", "hour", "campaign_name",
