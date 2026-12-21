@@ -25,7 +25,8 @@ API_BASE = f"https://graph.facebook.com/{API_VERSION}"
 
 SECRET_NAME = "APP_SECRET_JSON"
 CONFIG_SHEET = "設定"
-CONFIG_HEADERS = ["name", "start_date", "end_date", "sheet_name", "enabled"]
+CONFIG_HEADERS = ["name", "media", "start_date", "end_date", "enabled", "level"]
+CONFIG_MEDIA_SUFFIX = {"meta": "FB", "google": "G"}
 UPDATE_GRACE_DAYS = 14
 
 MEDIA_NAME = "FB"
@@ -37,16 +38,38 @@ PURCHASE_ACTION_TYPES = {
 
 ATTRIBUTION_WINDOWS = ["1d_view", "7d_click"]
 
-HEADERS = [
-    "media", "scope", "month", "day", "hour",
-    "campaign_name", "adset_name", "ad_name",
-    "audience", "cv_view_1d", "cv_click7d",
+# Media-specific output schemas. IDs are used internally, not written to cells.
+# Recognize previous Meta schema for a safe in-place migration.
+META_PREVIOUS_HEADERS = [
+    "media", "scope", "month", "day", "hour", "campaign_name",
+    "adset_name", "ad_name", "audience", "cv_view_1d", "cv_click7d",
+]
+META_HEADERS = [
+    "media", "scope", "month", "day", "hour", "campaign_name",
+    "adset_name", "ad_name", "audience", "spend_fee", "impressions", "clicks",
+    "cv_view_1d", "cv_click7d", "video_views",
+]
+GOOGLE_CONVERSION_ACTIONS = ("CTAボタンクリック", "体験申込完了")
+# Previous Google-only schema, recognized for a safe in-place upgrade.
+GOOGLE_PREVIOUS_HEADERS = [
+    "media", "scope", "month", "day", "hour", "campaign_name",
+    "adset_name", "keyword", "matchtype",
+    "all_cv_CTAボタンクリック", "all_cv_体験申込完了",
+    "spend_fee", "impressions", "clicks",
+]
+GOOGLE_HEADERS = [
+    "media", "scope", "month", "day", "hour", "campaign_name",
+    "adset_name", "audience", "keyword", "matchtype",
+    "spend_fee", "impressions", "clicks",
+    "all_cv_CTAボタンクリック", "all_cv_体験申込完了", "video_views",
+]
+GOOGLE_MATCH_TYPES = {"EXACT": "完全一致", "PHRASE": "フレーズ一致", "BROAD": "部分一致"}
+LEGACY_HEADERS = META_PREVIOUS_HEADERS + [
     "all_cv_CTAボタンクリック", "all_cv_体験申込完了", "campaign_id",
 ]
-
-GOOGLE_CONVERSION_ACTIONS = ("CTAボタンクリック", "体験申込完了")
-
-SCOPE_ORDER = ["month", "day", "hour", "ad", "gender", "age", "pf"]
+META_SCOPES = ["month", "day", "hour", "ad", "gender", "age", "pf"]
+GOOGLE_SCOPES = ["month", "day", "hour", "gender", "age", "keyword"]
+SCOPE_ORDER = ["month", "day", "hour", "ad", "gender", "age", "pf", "keyword"]
 
 GENDER_LABELS = {"male": "男性", "female": "女性", "unknown": "不明"}
 PLATFORM_LABELS = {
@@ -87,7 +110,7 @@ class ExportError(Exception):
     """Only fixed diagnostics and validated numbers may be displayed."""
 
 
-def load_config():
+def load_secret():
     raw = os.environ.get(SECRET_NAME)
 
     if not raw:
@@ -102,16 +125,18 @@ def load_config():
             f"{SECRET_NAME}が正しいJSON形式ではありません。"
         ) from None
 
+    if not isinstance(config, dict):
+        raise ExportError("SecretsのJSON形式が不正です。")
+    return config
+
+
+def load_config(config):
     try:
-        meta = config["meta"]
         sheets = config["sheets"]
         service_account = config["gcp_service_account"]
-
-        token = meta["token"]
-        account_id = str(meta["account_id"]).strip()
         spreadsheet_id = sheets["spreadsheet_id"]
 
-        if not isinstance(token, str) or not token.strip() or not account_id or not spreadsheet_id:
+        if not isinstance(spreadsheet_id, str) or not spreadsheet_id.strip():
             raise ValueError("必須項目が空欄です。")
 
         if not service_account.get("client_email"):
@@ -130,13 +155,26 @@ def load_config():
         service_account["private_key"].replace("\\n", "\n")
     )
 
+    return spreadsheet_id, service_account
+
+
+def meta_config(config):
+    try:
+        meta = config["meta"]
+        token = meta["token"]
+        account_id = str(meta["account_id"]).strip()
+        if not isinstance(token, str) or not token.strip() or not account_id:
+            raise ValueError
+    except (AttributeError, KeyError, ValueError, TypeError):
+        raise ExportError("Meta Ads Secrets configuration is missing or invalid.") from None
+
     if account_id.startswith("act_"):
         account_id = account_id[4:]
 
     if not re.fullmatch(r"[0-9]+", account_id):
         raise ExportError("広告アカウントIDの形式が不正です。")
 
-    return token, account_id, spreadsheet_id, service_account
+    return token, account_id
 
 
 # ==========================================
@@ -263,15 +301,16 @@ def config_date(value):
 
 
 def read_campaign_config(spreadsheet):
-    values = spreadsheet.values_get(sheet_range(CONFIG_SHEET, "A:E"), params={
+    values = spreadsheet.values_get(sheet_range(CONFIG_SHEET, "A:F"), params={
         "valueRenderOption": "UNFORMATTED_VALUE", "dateTimeRenderOption": "SERIAL_NUMBER",
     }).get("values", [])
     if not values or values[0] != CONFIG_HEADERS:
         raise ExportError("設定シートのヘッダーが不正です。")
-    configs = []
+    configs = {"FB": [], "G": []}
+    destinations = {}
     for raw in values[1:]:
-        row = (raw + [""] * 5)[:5]
-        name, start, end, title, enabled = row
+        row = (raw + [""] * 6)[:6]
+        name, media, start, end, enabled, level = row
         # Unused rows can contain unchecked checkboxes.
         if all(v == "" for v in row[:4]) and enabled in ("", False, "FALSE"):
             continue
@@ -281,21 +320,36 @@ def read_campaign_config(spreadsheet):
             active = False
         else:
             raise ExportError("設定シート: contains an invalid enabled value.")
-        if not isinstance(name, str) or not name.strip() or not isinstance(title, str):
-            raise ExportError("設定シート: contains an invalid name or sheet name.")
-        name, title = name.strip(), title.strip()
-        if (not title or len(title) > 100 or title.casefold() == CONFIG_SHEET.casefold()
-                or any(c in title for c in ":\\/?*[]") or any(ord(c) < 32 for c in title)):
-            raise ExportError("設定シート: contains an invalid destination sheet.")
+        if not isinstance(name, str) or not name.strip():
+            raise ExportError("設定シート: contains an invalid name.")
+        name = name.strip()
+        suffix = CONFIG_MEDIA_SUFFIX.get(media.strip().casefold()) if isinstance(media, str) else None
+        if suffix is None:
+            raise ExportError("設定シート: media must be Meta or Google.")
+        level = level.strip().lower() if isinstance(level, str) else None
+        if level == "":
+            level = "campaign"
+        if level not in {"campaign", "adset"} or (suffix == "G" and level != "campaign"):
+            raise ExportError("設定シート: level must be campaign or adset (Google: campaign only).")
         start, end = config_date(start), config_date(end)
         if start > end:
             raise ExportError("設定シート: contains a reversed date range.")
-        configs.append((name, start, end, title, active))
+        title = f"{name}_{start:%y%m}{suffix}"
+        if (len(title) > 100 or title.casefold() == CONFIG_SHEET.casefold()
+                or any(c in title for c in ":\\/?*[]") or any(ord(c) < 32 for c in title)):
+            raise ExportError("設定シート: contains an invalid destination sheet.")
+        spec = (name, start, end, title, active, level)
+        if title.casefold() in destinations:
+            if destinations[title.casefold()] != spec:
+                raise ExportError("設定シート: conflicting rows generate the same destination sheet.")
+            continue
+        destinations[title.casefold()] = spec
+        configs[suffix].append(spec)
     return configs
 
 
 def is_update_target(config, today):
-    _, start, end, _, enabled = config
+    _, start, end, _, enabled, *_ = config
     return enabled and start < today and (today - end).days <= UPDATE_GRACE_DAYS
 
 
@@ -354,18 +408,26 @@ def fetch_insights(
     since,
     until,
     report=print,
+    report_level="campaign",
 ):
     url = f"{API_BASE}/act_{account_id}/insights"
 
-    level = "ad" if scope == "ad" else "campaign"
+    level = "ad" if scope == "ad" else report_level
     dimension_fields = ["campaign_id", "campaign_name"]
-    if scope == "ad":
-        dimension_fields.extend(["adset_name", "ad_name"])
+    if level in {"adset", "ad"}:
+        dimension_fields.extend(["adset_id", "adset_name"])
+    if level == "ad":
+        dimension_fields.extend(["ad_id", "ad_name"])
+
+    metric_fields = ["actions", "spend", "impressions", "inline_link_clicks"]
+    # Meta's Insights API does not permit video_* fields with hourly breakdowns.
+    if scope != "hour":
+        metric_fields.append("video_thruplay_watched_actions")
 
     params = {
         "level": level,
         "filtering": json.dumps([{"field": "campaign.id", "operator": "IN", "value": [campaign_id]}]),
-        "fields": ",".join(["date_start", "date_stop", *dimension_fields, "actions"]),
+        "fields": ",".join(["date_start", "date_stop", *dimension_fields, *metric_fields]),
         "time_range": json.dumps({
             "since": since.isoformat(),
             "until": until.isoformat(),
@@ -395,7 +457,7 @@ def fetch_insights(
         if not isinstance(result.get("data"), list):
             raise ExportError("Meta API returned invalid data.")
         for item in result["data"]:
-            validate_insight(item, breakdown, since, until, scope)
+            validate_insight(item, breakdown, since, until, scope, level)
             if item.get("campaign_id") != campaign_id:
                 raise ExportError("Meta API returned an unexpected campaign.")
         all_data.extend(result["data"])
@@ -411,12 +473,14 @@ def fetch_insights(
         params["after"] = cursor
 
 
-def validate_insight(item, breakdown, since, until, scope):
+def validate_insight(item, breakdown, since, until, scope, level):
     if not isinstance(item, dict):
         raise ExportError("Meta API returned an invalid row.")
     keys = ["date_start", "campaign_name"]
-    if scope == "ad":
-        keys.extend(["adset_name", "ad_name"])
+    if level in {"adset", "ad"}:
+        keys.extend(["adset_name", "adset_id"])
+    if level == "ad":
+        keys.extend(["ad_name", "ad_id"])
     if breakdown:
         keys.append(breakdown)
     if any(not isinstance(item.get(key), str) or not item[key] for key in keys):
@@ -473,7 +537,41 @@ def normalize_hour(value):
     raise ExportError("Invalid hourly report value.")
 
 
-def build_row(scope, data):
+def extract_meta_delivery(data, scope):
+    try:
+        spend = decimal_metric(data.get("spend", 0))
+        if spend < 0:
+            raise ValueError
+        fee = spend / 0.4
+        if not math.isfinite(fee):
+            raise ValueError
+        fee = int(fee) if fee.is_integer() else fee
+        impressions = integer_metric(data.get("impressions", 0))
+        clicks = integer_metric(data.get("inline_link_clicks", 0))
+        if scope == "hour":
+            # Unsupported is not the same as zero actual views.
+            video_views = ""
+        else:
+            stats = data.get("video_thruplay_watched_actions", [])
+            if not isinstance(stats, list):
+                raise ValueError
+            video_views = 0
+            seen = set()
+            for stat in stats:
+                if not isinstance(stat, dict):
+                    raise ValueError
+                action_type = stat.get("action_type")
+                if not isinstance(action_type, str) or not action_type or action_type in seen:
+                    raise ValueError
+                seen.add(action_type)
+                # Use the total value, not its attribution-window subdivisions.
+                video_views += integer_metric(stat["value"])
+        return fee, impressions, clicks, video_views
+    except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
+        raise ExportError("Meta API returned invalid delivery metrics.") from None
+
+
+def build_row(scope, data, report_level="campaign"):
     actual_date = date.fromisoformat(data["date_start"])
     month_value = to_sheet_date(first_day_of_month(actual_date)) if scope in {"month", "day"} else ""
     day_value = to_sheet_date(actual_date) if scope == "day" else ""
@@ -485,29 +583,30 @@ def build_row(scope, data):
     elif scope == "pf":
         audience = PLATFORM_LABELS.get(data.get("publisher_platform"), "Uncategorized")
     cv_view_1d, cv_click7d = extract_purchase_cv(data.get("actions", []), hourly=(scope == "hour"))
+    fee, impressions, clicks, video_views = extract_meta_delivery(data, scope)
     return [
         MEDIA_NAME, scope, month_value, day_value,
         normalize_hour(data.get(BREAKDOWNS["hour"])) if scope == "hour" else "",
         data["campaign_name"],
-        data.get("adset_name", "") if scope == "ad" else "",
+        data.get("adset_name", "") if scope == "ad" or report_level == "adset" else "",
         data.get("ad_name", "") if scope == "ad" else "",
-        audience, cv_view_1d, cv_click7d, "", "", data["campaign_id"],
+        audience, fee, impressions, clicks, cv_view_1d, cv_click7d, video_views,
     ]
 
 
 def row_sort_key(row):
     return (SCOPE_ORDER.index(row[1]), row[2] if isinstance(row[2], int) else -1,
-            row[3] if isinstance(row[3], int) else -1, row[4] if isinstance(row[4], int) else -1, *map(str, row[5:9]), row[0], row[13])
+            row[3] if isinstance(row[3], int) else -1, row[4] if isinstance(row[4], int) else -1, *map(str, row[5:9]), row[0])
 
 
-def collect_campaign(token, account_id, campaign_id, start, end, report=print):
+def collect_campaign(token, account_id, campaign_id, start, end, report=print, report_level="campaign"):
     rows = []
-    for scope in SCOPE_ORDER:
+    for scope in META_SCOPES:
         report('取得開始 scope=%s' % scope)
         ranges = get_month_ranges(start, end) if scope == "month" else [(start, end)]
         for since, until in ranges:
-            records = fetch_insights(token, account_id, campaign_id, scope, since, until, report)
-            rows.extend(build_row(scope, record) for record in records)
+            records = fetch_insights(token, account_id, campaign_id, scope, since, until, report, report_level)
+            rows.extend(build_row(scope, record, report_level) for record in records)
     return rows
 
 
@@ -516,28 +615,23 @@ def collect_all_data(token, account_id, configs, today, report=print):
     if not targets:
         return {}
     campaigns = list_campaigns(token, account_id, report)
-    # 同じ出力先・同じIDへの異なる期間設定は誤上書き防止のため拒否。
     jobs = {}
-    for name, start, end, title, enabled in configs:
+    names = {}
+    for name, start, end, title, enabled, level in targets:
         for cid, campaign_name in campaigns.items():
             if name not in campaign_name:
                 continue
-            key = (title, cid)
-            spec = (start, end, enabled)
-            if key in jobs and jobs[key] != spec:
-                if is_update_target((name, start, end, title, enabled), today) or is_update_target((name, *jobs[key][:2], title, jobs[key][2]), today):
-                    raise ExportError("Conflicting campaign settings for the same destination.")
-            else:
-                jobs[key] = spec
-    updates = {}
-    cache = {}
-    for (title, cid), (start, end, enabled) in jobs.items():
-        if not is_update_target(("", start, end, title, enabled), today):
-            continue
+            key = (title, campaign_name)
+            if key in names and names[key] != cid:
+                raise ExportError("Duplicate Meta campaign names in one destination; existing data retained.")
+            names[key] = cid
+            jobs[(title, cid)] = (start, end, level)
+    updates, cache = {}, {}
+    for (title, cid), (start, end, level) in jobs.items():
         until = min(end, today - timedelta(days=1))
-        key = (cid, start, until)
+        key = (cid, start, until, level)
         if key not in cache:
-            cache[key] = collect_campaign(token, account_id, cid, start, until, report)
+            cache[key] = collect_campaign(token, account_id, cid, start, until, report, level)
         rows = cache[key]
         if rows:
             updates.setdefault(title, {})[(MEDIA_NAME, cid)] = rows
@@ -671,99 +765,150 @@ class GoogleAdsREST:
         return campaigns
 
 
-def google_campaign_rows(api, cid, media, start, end, report=print):
-    definitions = {
-        "month": ("campaign", "segments.month"),
-        "day": ("campaign", "segments.date"),
-        "hour": ("campaign", "segments.hour"),
-        "ad": ("ad_group_ad", "ad_group.id, ad_group.name, ad_group_ad.ad.id, ad_group_ad.ad.name"),
-        "gender": ("gender_view", "ad_group_criterion.gender.type"),
-        "age": ("age_range_view", "ad_group_criterion.age_range.type"),
-        "pf": ("campaign", "segments.ad_network_type"),
+GOOGLE_DEFINITIONS = {
+    "month": ("campaign", "segments.month"),
+    "day": ("campaign", "segments.date"),
+    "hour": ("campaign", "segments.hour"),
+    "gender": ("gender_view", "ad_group_criterion.gender.type"),
+    "age": ("age_range_view", "ad_group_criterion.age_range.type"),
+    "keyword": ("keyword_view", "ad_group.id, ad_group.name, ad_group_criterion.criterion_id, "
+                "ad_group_criterion.keyword.text, ad_group_criterion.keyword.match_type"),
+}
+
+
+def integer_metric(value):
+    if type(value) is int:
+        result = value
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+        result = int(value)
+    else:
+        raise ValueError
+    if result < 0:
+        raise ValueError
+    return result
+
+
+def decimal_metric(value):
+    if type(value) not in (int, float, str):
+        raise ValueError
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError
+    return result
+
+
+def valid_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value):
+        raise ValueError
+    return value
+
+
+def google_dimensions(item, cid, media, scope, start, end):
+    c, seg = item["campaign"], item.get("segments", {})
+    if c["id"] != cid or not isinstance(c["name"], str) or not c["name"]:
+        raise ValueError
+    month = day = hour = group = keyword = matchtype = audience = ""
+    identity = ()
+    if scope in {"month", "day"}:
+        d = date.fromisoformat(seg["month" if scope == "month" else "date"])
+        if scope == "day" and not start <= d <= end:
+            raise ValueError
+        if scope == "month" and not first_day_of_month(start) <= d <= first_day_of_month(end):
+            raise ValueError
+        month = to_sheet_date(first_day_of_month(d))
+        if scope == "day":
+            day = to_sheet_date(d)
+    elif scope == "hour":
+        # Protobuf JSON may omit a default-valued hour (midnight).
+        hour = seg.get("hour", 0)
+        if type(hour) is not int or not 0 <= hour <= 23:
+            raise ValueError
+    elif scope == "keyword":
+        ag, criterion = item["adGroup"], item["adGroupCriterion"]
+        group = ag["name"]
+        keyword = criterion["keyword"]["text"]
+        matchtype = GOOGLE_MATCH_TYPES.get(criterion["keyword"]["matchType"], "不明")
+        if not all(isinstance(x, str) and x for x in (group, keyword, matchtype)):
+            raise ValueError
+        identity = (valid_id(ag["id"]), valid_id(criterion["criterionId"]))
+    elif scope == "gender":
+        audience = GOOGLE_GENDER.get(item["adGroupCriterion"]["gender"]["type"], "不明")
+    elif scope == "age":
+        audience = GOOGLE_AGE.get(item["adGroupCriterion"]["ageRange"]["type"], "UNDETERMINED")
+    dims = {
+        "media": media, "scope": scope, "month": month, "day": day, "hour": hour,
+        "campaign_name": c["name"], "adset_name": group, "keyword": keyword,
+        "matchtype": matchtype, "audience": audience,
     }
+    return (identity, tuple(dims[name] for name in GOOGLE_HEADERS if name in dims))
+
+
+def google_campaign_rows(api, cid, media, start, end, report=print):
     rows = []
-    for scope in SCOPE_ORDER:
+    for scope in GOOGLE_SCOPES:
+        if scope == "keyword" and media != GOOGLE_MEDIA["SEARCH"]:
+            continue
         report("Google Ads acquisition scope=%s" % scope)
-        resource, fields = definitions[scope]
-        query = (f"SELECT campaign.id, campaign.name, {fields}, segments.conversion_action_name, metrics.all_conversions FROM {resource} "
-                 f"WHERE campaign.id = {cid} AND segments.date BETWEEN '{start.isoformat()}' AND '{end.isoformat()}'")
+        resource, fields = GOOGLE_DEFINITIONS[scope]
+        prefix = f"SELECT campaign.id, campaign.name, {fields}, "
+        suffix = (f" FROM {resource} WHERE campaign.id = {cid} "
+                  f"AND segments.date BETWEEN '{start.isoformat()}' AND '{end.isoformat()}'")
+        if scope == "keyword":
+            suffix += " AND ad_group_criterion.negative = FALSE"
+        # Conversion segments and delivery metrics must be queried separately.
+        delivery_query = prefix + "metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.video_trueview_views" + suffix
+        cv_query = prefix + "segments.conversion_action_name, metrics.all_conversions" + suffix
         grouped = {}
-        for item in api.search(query):
-            c = item.get("campaign", {})
-            if c.get("id") != cid or not isinstance(c.get("name"), str) or not c["name"]:
-                raise ExportError("Google Ads API returned an unexpected campaign.")
-            seg = item.get("segments", {})
-            month = day = hour = group = ad = audience = ""
-            identity = ()
-            try:
-                if scope in {"month", "day"}:
-                    d = date.fromisoformat(seg[scope if scope == "month" else "date"])
-                    if scope == "day" and not start <= d <= end or scope == "month" and not first_day_of_month(start) <= d <= first_day_of_month(end):
+        for query, is_cv in ((delivery_query, False), (cv_query, True)):
+            for item in api.search(query):
+                try:
+                    key = google_dimensions(item, cid, media, scope, start, end)
+                    metrics = item.get("metrics", {})
+                    if not isinstance(metrics, dict):
                         raise ValueError
-                    month = to_sheet_date(first_day_of_month(d))
-                    if scope == "day":
-                        day = to_sheet_date(d)
-                elif scope == "hour":
-                    h = seg.get("hour", 0)
-                    if type(h) is not int or not 0 <= h <= 23:
-                        raise ValueError
-                    hour = h
-                elif scope == "ad":
-                    ag, a = item["adGroup"], item["adGroupAd"]["ad"]
-                    group, ad = ag["name"], a.get("name") or a["id"]
-                    identity = (ag["id"], a["id"])
-                elif scope == "gender":
-                    audience = GOOGLE_GENDER.get(item["adGroupCriterion"]["gender"]["type"], "不明")
-                elif scope == "age":
-                    audience = GOOGLE_AGE.get(item["adGroupCriterion"]["ageRange"]["type"], "UNDETERMINED")
-                elif scope == "pf":
-                    network = seg.get("adNetworkType", "UNKNOWN")
-                    audience = GOOGLE_NETWORK.get(network, network)
-                action_name = seg.get("conversionActionName")
-                if not isinstance(action_name, str) or not action_name:
-                    raise ValueError
-                raw = item.get("metrics", {}).get("allConversions", 0)
-                if type(raw) not in (int, float, str):
-                    raise ValueError
-                cv = float(raw)
-                if not math.isfinite(cv):
-                    raise ValueError
-            except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
-                raise ExportError("Google Ads API returned invalid report data.") from None
-            key = (media, scope, month, day, hour, c["name"], group, ad, audience)
-            key_id = (key, identity)
-            totals = grouped.setdefault(key_id, [0.0] * len(GOOGLE_CONVERSION_ACTIONS))
-            if action_name in GOOGLE_CONVERSION_ACTIONS:
-                index = GOOGLE_CONVERSION_ACTIONS.index(action_name)
-                totals[index] += cv
-                if not math.isfinite(totals[index]):
-                    raise ExportError("Google Ads conversion total is invalid.")
-        for (key, _), totals in grouped.items():
-            values = [int(cv) if cv.is_integer() else cv for cv in totals]
-            rows.append([*key, "", "", *values, cid])
+                    totals = grouped.setdefault(key, [0.0, 0.0, 0, 0, 0, 0])
+                    if is_cv:
+                        action = item.get("segments", {}).get("conversionActionName")
+                        if not isinstance(action, str) or not action:
+                            raise ValueError
+                        count = decimal_metric(metrics.get("allConversions", 0))
+                        if action in GOOGLE_CONVERSION_ACTIONS:
+                            index = GOOGLE_CONVERSION_ACTIONS.index(action)
+                            totals[index] += count
+                            if not math.isfinite(totals[index]):
+                                raise ValueError
+                    else:
+                        for i, field in enumerate(("costMicros", "impressions", "clicks", "videoTrueviewViews"), 2):
+                            totals[i] += integer_metric(metrics.get(field, 0))
+                except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
+                    raise ExportError("Google Ads API returned invalid report data.") from None
+        for (_, dimensions), totals in grouped.items():
+            if not any(totals):
+                continue
+            cv1, cv2, cost_micros, impressions, clicks, video_views = totals
+            fee = cost_micros / 1_000_000 / 0.4
+            cv1, cv2, fee = (int(x) if x.is_integer() else x for x in (cv1, cv2, fee))
+            rows.append([*dimensions, fee, impressions, clicks, cv1, cv2, video_views])
     return rows
 
 
 def collect_google_data(api, configs, today, report=print):
-    if not any(is_update_target(c, today) for c in configs):
+    targets = [c for c in configs if is_update_target(c, today)]
+    if not targets:
         return {}
     campaigns = api.campaigns()
-    jobs = {}
-    for name, start, end, title, enabled in configs:
+    jobs, names = {}, {}
+    for name, start, end, title, enabled, level in targets:
         for cid, (campaign_name, media) in campaigns.items():
             if name not in campaign_name:
                 continue
-            key = (title, media, cid)
-            spec = (start, end, enabled)
-            if key in jobs and jobs[key] != spec:
-                if is_update_target((name, start, end, title, enabled), today) or is_update_target((name, *jobs[key][:2], title, jobs[key][2]), today):
-                    raise ExportError("Conflicting Google campaign settings for the same destination.")
-            else:
-                jobs[key] = spec
+            key = (title, media, campaign_name)
+            if key in names and names[key] != cid:
+                raise ExportError("Duplicate Google campaign names in one destination; existing data retained.")
+            names[key] = cid
+            jobs[(title, media, cid)] = (start, end)
     updates, cache = {}, {}
-    for (title, media, cid), (start, end, enabled) in jobs.items():
-        if not is_update_target(("", start, end, title, enabled), today):
-            continue
+    for (title, media, cid), (start, end) in jobs.items():
         until = min(end, today - timedelta(days=1))
         key = (media, cid, start, until)
         if key not in cache:
@@ -790,6 +935,7 @@ def connect_sheet(spreadsheet_id, service_account):
 
 
 PUBLICATION_KEY = "meta_nikke_gitreport_publication"
+IDENTITY_KEY = "gitreport_campaign_identity_v1"
 
 
 def raw_cell(value):
@@ -809,47 +955,117 @@ def column_format(sheet_id, first, last, number_type, pattern):
 
 def report_key(row):
     media = MEDIA_NAME if row[0] in {MEDIA_NAME, "Facebook広告"} else row[0]
-    return (media, row[13])
+    return (media, row[5])
+
+
+def destination_media(title):
+    if title.endswith("FB"):
+        return {MEDIA_NAME, "Facebook広告"}
+    if title.endswith("G"):
+        return set(GOOGLE_MEDIA.values())
+    raise ExportError("Destination sheet has an invalid media suffix.")
+
+
+def destination_headers(title):
+    return META_HEADERS if title.endswith("FB") else GOOGLE_HEADERS
+
+
+def destination_scopes(title):
+    return META_SCOPES if title.endswith("FB") else GOOGLE_SCOPES
 
 
 def existing_report_rows(spreadsheet, title, grid_width):
-    owned_range = "A:" + chr(64 + min(grid_width, len(HEADERS)))
+    headers = destination_headers(title)
+    max_width = max(len(headers), len(LEGACY_HEADERS))
+    owned_range = "A:" + chr(64 + min(grid_width, max_width))
     values = spreadsheet.values_get(sheet_range(title, owned_range), params={
         "valueRenderOption": "UNFORMATTED_VALUE", "dateTimeRenderOption": "SERIAL_NUMBER",
     }).get("values", [])
     if not values:
-        return [], False
-    # Accept the previous FB-only and FB/Google schemas.
-    legacy = 12 if values[0] == HEADERS[:11] + ["campaign_id"] else (
-        13 if values[0] == HEADERS[:11] + ["CV", "campaign_id"] else 0
-    )
-    if not legacy and values[0] != HEADERS:
-        raise ExportError("Destination sheet has an incompatible header; existing data retained.")
+        return [], 0
+    old_header = values[0]
+    legacy = 0
+    previous_google = title.endswith("G") and old_header == GOOGLE_PREVIOUS_HEADERS
+    previous_meta = title.endswith("FB") and old_header == META_PREVIOUS_HEADERS
+    if old_header != headers:
+        legacy = (
+            len(GOOGLE_PREVIOUS_HEADERS) if previous_google else
+            len(META_PREVIOUS_HEADERS) if previous_meta else
+            14 if old_header == LEGACY_HEADERS else
+            13 if old_header == META_PREVIOUS_HEADERS + ["CV", "campaign_id"] else
+            12 if old_header == META_PREVIOUS_HEADERS + ["campaign_id"] else 0
+        )
+        if not legacy:
+            raise ExportError("Destination sheet has an incompatible header; existing data retained.")
     formulas = spreadsheet.values_get(sheet_range(title, owned_range), params={
         "valueRenderOption": "FORMULA",
     }).get("values", [])
     if any(isinstance(v, str) and v.startswith("=") for row in formulas for v in row):
         raise ExportError("Destination report contains formulas; existing data retained.")
+
     rows = []
-    for row in values[1:]:
-        if not row or all(v == "" for v in row):
+    input_width = legacy or len(headers)
+    for raw in values[1:]:
+        if not raw or all(v == "" for v in raw):
             continue
-        if legacy:
-            if len(row) != legacy:
-                raise ExportError("Destination legacy report contains incompatible data; existing data retained.")
-            # The old total CV cannot be attributed to either action.
-            # Leave both action values blank for retained legacy rows.
-            row = row[:11] + ["", ""] + [row[-1]]
-        if (len(row) != len(HEADERS) or row[0] not in {MEDIA_NAME, "Facebook広告", *GOOGLE_MEDIA.values()} or row[1] not in SCOPE_ORDER
-                or not isinstance(row[13], str) or not re.fullmatch(r"[0-9]+", row[13])):
+        if len(raw) > input_width:
+            raise ExportError("Destination report contains data outside its report columns.")
+        row = list(raw) + [""] * (input_width - len(raw))
+        if (row[0] not in destination_media(title) or not isinstance(row[5], str) or not row[5]
+                or row[1] not in (META_SCOPES if legacy and not previous_google else destination_scopes(title))):
             raise ExportError("Destination report contains incompatible data; existing data retained.")
+        old_id = None
+        if previous_google:
+            # Preserve existing Google-only metrics in their new columns.
+            old_values = dict(zip(old_header, row))
+            old_values["matchtype"] = GOOGLE_MATCH_TYPES.get(old_values["matchtype"], old_values["matchtype"])
+            # Video views and audience did not exist in this schema: leave unavailable values blank.
+            row = [old_values.get(h, "") for h in GOOGLE_HEADERS]
+        elif previous_meta:
+            # New metrics were not previously collected; keep unknown history blank.
+            old_values = dict(zip(old_header, row))
+            row = [old_values.get(h, "") for h in META_HEADERS]
+        elif legacy:
+            old_id = row[-1]
+            if not isinstance(old_id, str) or not re.fullmatch(r"[0-9]+", old_id):
+                raise ExportError("Destination legacy report contains an invalid campaign ID.")
+            if title.endswith("FB"):
+                old_values = dict(zip(old_header, row))
+                row = [old_values.get(h, "") for h in META_HEADERS]
+            else:
+                # Preserve the older audience and conversion values; no invented delivery metrics.
+                if row[1] not in GOOGLE_SCOPES:
+                    continue
+                old_values = dict(zip(old_header, row))
+                row = [old_values.get(h, "") for h in GOOGLE_HEADERS]
         for i in (2, 3):
             if row[i] != "":
                 if type(row[i]) not in (int, float) or row[i] != int(row[i]):
                     raise ExportError("Destination report contains an invalid date.")
                 row[i] = int(row[i])
-        rows.append(row)
+        if len(row) != len(headers):
+            raise ExportError("Destination report has an invalid output width.")
+        rows.append((row, old_id))
     return rows, legacy
+
+
+def campaign_identity_map(entries, title):
+    result = {}
+    for entry in entries:
+        if entry.get("metadataKey") != IDENTITY_KEY:
+            continue
+        try:
+            media, name, cid = json.loads(entry["metadataValue"])
+            if media not in destination_media(title) or not isinstance(name, str) or not name:
+                raise ValueError
+            valid_id(cid)
+            key = (MEDIA_NAME if media == "Facebook広告" else media, name)
+            if key in result and result[key] != cid:
+                raise ValueError
+            result[key] = cid
+        except (KeyError, TypeError, ValueError):
+            raise ExportError("Destination campaign identity metadata is invalid.") from None
+    return result
 
 
 def write_to_sheet(spreadsheet, updates, report=print):
@@ -858,9 +1074,11 @@ def write_to_sheet(spreadsheet, updates, report=print):
         return
     # All output sheets, formats, notes and receipt are committed together.
     metadata = spreadsheet.fetch_sheet_metadata(params={"fields":
-        "sheets(properties(sheetId,title,gridProperties)),developerMetadata(metadataId,metadataKey)"
+        "sheets(properties(sheetId,title,gridProperties),developerMetadata(metadataId,metadataKey,metadataValue)),"
+        "developerMetadata(metadataId,metadataKey)"
     })
     properties = [sheet["properties"] for sheet in metadata["sheets"]]
+    sheet_metadata = {item["properties"]["title"]: item.get("developerMetadata", []) for item in metadata["sheets"]}
     by_title = {p["title"]: p for p in properties}
     in_use = {p["sheetId"] for p in properties}
     commands = []
@@ -869,17 +1087,51 @@ def write_to_sheet(spreadsheet, updates, report=print):
         sheet = by_title.get(title)
         if sheet is None and any(t.casefold() == title.casefold() for t in by_title):
             raise ExportError("Destination sheet name conflicts with an existing sheet.")
-        old_rows, legacy = existing_report_rows(spreadsheet, title, sheet["gridProperties"]["columnCount"]) if sheet is not None else ([], False)
-        # Zero-row campaigns are absent from replacements and remain untouched.
-        data_rows = [r for r in old_rows if report_key(r) not in replacements]
+        headers = destination_headers(title)
+        old_rows, legacy = existing_report_rows(spreadsheet, title, sheet["gridProperties"]["columnCount"]) if sheet is not None else ([], 0)
+        # Campaign IDs stay internal (sheet-level developer metadata, not cells).
+        # This permits safe replacement even when a campaign is renamed.
+        identity_entries = sheet_metadata.get(title, [])
+        old_identities = campaign_identity_map(identity_entries, title)
+        replacement_names = {}
+        for key, new_rows in replacements.items():
+            for row in new_rows:
+                if len(row) != len(headers) or row[0] not in destination_media(title) or row[1] not in destination_scopes(title):
+                    raise ExportError("Report media or schema does not match destination sheet.")
+                name_key = report_key(row)
+                if name_key in replacement_names and replacement_names[name_key] != key:
+                    raise ExportError("Duplicate campaign name in destination; existing data retained.")
+                replacement_names[name_key] = key
+        data_rows = []
+        next_identities = {}
+        for row, old_id in old_rows:
+            name_key = report_key(row)
+            old_id = old_id if old_id is not None else old_identities.get(name_key)
+            if old_id is not None and (name_key[0], old_id) in replacements:
+                continue
+            if old_id is None and name_key in replacement_names:
+                # Manually pasted data without internal metadata falls back to name.
+                continue
+            if name_key in replacement_names:
+                raise ExportError("Campaign name conflict with retained data; existing data retained.")
+            if old_id is not None:
+                if name_key in next_identities and next_identities[name_key] != old_id:
+                    raise ExportError("Duplicate campaign names in retained data; existing data retained.")
+                next_identities[name_key] = old_id
+            data_rows.append(row)
         for new_rows in replacements.values():
             data_rows.extend(new_rows)
+        for name_key, (_, cid) in replacement_names.items():
+            next_identities[name_key] = cid
         for row in data_rows:
             if row[1] == "hour":
                 row[4] = normalize_hour(row[4])
         data_rows.sort(key=row_sort_key)
-        rows = [HEADERS, *data_rows]
-        height, width = max(len(rows), 2), len(HEADERS)
+        rows = [headers, *data_rows]
+        height, width = max(len(rows), 2), len(headers)
+        # Delete old report cells (including legacy trailing columns) only
+        # within the previously verified report width, never adjacent data.
+        clear_width = max(width, legacy)
         total += len(data_rows)
         if sheet is None:
             sheet_id = 1
@@ -904,26 +1156,45 @@ def write_to_sheet(spreadsheet, updates, report=print):
                     "properties": {"sheetId": sheet_id, "gridProperties": {"frozenRowCount": 1}},
                     "fields": "gridProperties.frozenRowCount",
                 }})
+        for entry in identity_entries:
+            if entry.get("metadataKey") == IDENTITY_KEY:
+                commands.append({"deleteDeveloperMetadata": {
+                    "dataFilter": {"developerMetadataLookup": {"metadataId": entry["metadataId"]}},
+                }})
+        for (media, name), cid in next_identities.items():
+            commands.append({"createDeveloperMetadata": {"developerMetadata": {
+                "metadataKey": IDENTITY_KEY,
+                "metadataValue": json.dumps([media, name, cid], ensure_ascii=False, separators=(",", ":")),
+                "location": {"sheetId": sheet_id}, "visibility": "DOCUMENT",
+            }}})
         if legacy:
-            # Clear the inherited TEXT format on the former campaign_id column.
+            # Reset previous report formats and notes for columns being repurposed.
             commands.append({"repeatCell": {
-                "range": {"sheetId": sheet_id, "startColumnIndex": legacy - 1, "endColumnIndex": legacy},
-                "cell": {}, "fields": "userEnteredFormat.numberFormat",
+                "range": {"sheetId": sheet_id, "startColumnIndex": 7, "endColumnIndex": clear_width},
+                "cell": {}, "fields": "userEnteredFormat.numberFormat,note",
             }})
         commands.extend([
             {"updateCells": {
-                "range": {"sheetId": sheet_id, "startRowIndex": 0, "startColumnIndex": 0, "endColumnIndex": width},
+                "range": {"sheetId": sheet_id, "startRowIndex": 0, "startColumnIndex": 0, "endColumnIndex": clear_width},
                 "rows": [{"values": [raw_cell(v) for v in row]} for row in rows],
                 "fields": "userEnteredValue",
             }},
             column_format(sheet_id, 2, 4, "DATE", "yyyy-mm-dd"),
-            column_format(sheet_id, 13, 14, "TEXT", "@"),
-            {"repeatCell": {
-                "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1,
-                          "startColumnIndex": 9, "endColumnIndex": 11},
-                "cell": {"note": "website_purchase"}, "fields": "note",
-            }},
         ])
+        if title.endswith("FB"):
+            commands.append({"repeatCell": {
+                "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1,
+                          "startColumnIndex": 12, "endColumnIndex": 14},
+                "cell": {"note": "website_purchase"}, "fields": "note",
+            }})
+        video_col = headers.index("video_views")
+        video_note = ("ThruPlay（15秒以上、または短い動画の完了視聴）。hourはAPI制限により取得対象外。"
+                      if title.endswith("FB") else "TrueView視聴回数（Google Ads API）")
+        commands.append({"repeatCell": {
+            "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1,
+                      "startColumnIndex": video_col, "endColumnIndex": video_col + 1},
+            "cell": {"note": video_note}, "fields": "note",
+        }})
 
     for item in metadata.get("developerMetadata", []):
         if item["metadataKey"] == PUBLICATION_KEY:
@@ -952,19 +1223,27 @@ def write_to_sheet(spreadsheet, updates, report=print):
 
 def main(report=print):
     report("Meta / Google Ads report start")
-    token, account_id, spreadsheet_id, service_account = load_config()
+    secret = load_secret()
+    spreadsheet_id, service_account = load_config(secret)
     spreadsheet = connect_sheet(spreadsheet_id, service_account)
     configs = read_campaign_config(spreadsheet)
-    if not any(c[4] for c in configs):
+    meta_configs, google_configs = configs["FB"], configs["G"]
+    if not any(c[4] for c in meta_configs + google_configs):
         report("No enabled campaigns; existing data retained.")
         return
-    timezone = get_account_timezone(token, account_id, report)
-    today = datetime.now(timezone).date()
-    updates = collect_all_data(token, account_id, configs, today, report)
-    google = GoogleAdsREST(google_config(), report)
-    google_updates = collect_google_data(google, configs, google.today(), report)
-    for title, replacements in google_updates.items():
-        updates.setdefault(title, {}).update(replacements)
+
+    updates = {}
+    # 対象媒体の設定行だけを各広告APIへ渡す。
+    if any(c[4] for c in meta_configs):
+        token, account_id = meta_config(secret)
+        timezone = get_account_timezone(token, account_id, report)
+        today = datetime.now(timezone).date()
+        updates.update(collect_all_data(token, account_id, meta_configs, today, report))
+
+    if any(c[4] for c in google_configs):
+        google = GoogleAdsREST(google_config(), report)
+        google_updates = collect_google_data(google, google_configs, google.today(), report)
+        updates.update(google_updates)
     # API取得がすべて成功した場合に限り書き込む。
     write_to_sheet(spreadsheet, updates, report)
     report("すべての処理が正常に完了しました。")
