@@ -35,6 +35,7 @@ MEDIA_NAME = "FB"
 PURCHASE_ACTION_TYPES = {
     "offsite_conversion.fb_pixel_purchase"
 }
+CHECKOUT_ACTION_TYPE = "offsite_conversion.fb_pixel_initiate_checkout"
 
 ATTRIBUTION_WINDOWS = ["1d_view", "7d_click"]
 
@@ -44,11 +45,12 @@ META_PREVIOUS_HEADERS = [
     "media", "scope", "month", "day", "hour", "campaign_name",
     "adset_name", "ad_name", "audience", "cv_view_1d", "cv_click7d",
 ]
-META_HEADERS = [
+META_DELIVERY_HEADERS = [
     "media", "scope", "month", "day", "hour", "campaign_name",
     "adset_name", "ad_name", "audience", "spend_fee", "impressions", "clicks",
     "cv_view_1d", "cv_click7d", "video_views",
 ]
+META_HEADERS = META_DELIVERY_HEADERS[:12] + ["m_cv"] + META_DELIVERY_HEADERS[12:]
 GOOGLE_CONVERSION_ACTIONS = ("CTAボタンクリック", "体験申込完了")
 # Previous Google-only schema, recognized for a safe in-place upgrade.
 GOOGLE_PREVIOUS_HEADERS = [
@@ -57,12 +59,13 @@ GOOGLE_PREVIOUS_HEADERS = [
     "all_cv_CTAボタンクリック", "all_cv_体験申込完了",
     "spend_fee", "impressions", "clicks",
 ]
-GOOGLE_HEADERS = [
+GOOGLE_VIDEO_HEADERS = [
     "media", "scope", "month", "day", "hour", "campaign_name",
     "adset_name", "audience", "keyword", "matchtype",
     "spend_fee", "impressions", "clicks",
     "all_cv_CTAボタンクリック", "all_cv_体験申込完了", "video_views",
 ]
+GOOGLE_HEADERS = GOOGLE_VIDEO_HEADERS[:13] + ["m_cv", "cv_view", "cv_click", "video_views"]
 GOOGLE_MATCH_TYPES = {"EXACT": "完全一致", "PHRASE": "フレーズ一致", "BROAD": "部分一致"}
 LEGACY_HEADERS = META_PREVIOUS_HEADERS + [
     "all_cv_CTAボタンクリック", "all_cv_体験申込完了", "campaign_id",
@@ -409,10 +412,13 @@ def fetch_insights(
     until,
     report=print,
     report_level="campaign",
+    checkout_only=False,
 ):
     url = f"{API_BASE}/act_{account_id}/insights"
 
     level = "ad" if scope == "ad" else report_level
+    if checkout_only and level == "campaign":
+        level = "adset"
     dimension_fields = ["campaign_id", "campaign_name"]
     if level in {"adset", "ad"}:
         dimension_fields.extend(["adset_id", "adset_name"])
@@ -423,6 +429,8 @@ def fetch_insights(
     # Meta's Insights API does not permit video_* fields with hourly breakdowns.
     if scope != "hour":
         metric_fields.append("video_thruplay_watched_actions")
+    if checkout_only:
+        metric_fields = ["actions"]
 
     params = {
         "level": level,
@@ -439,6 +447,12 @@ def fetch_insights(
         "action_report_time": "impression",
         "limit": PAGE_LIMIT,
     }
+
+    if checkout_only:
+        # Use the actual attribution setting configured at ad-set level.
+        # Do not combine this with the explicit purchase attribution windows.
+        del params["action_attribution_windows"]
+        params["use_unified_attribution_setting"] = "true"
 
     # 日別のみ1日ごと。それ以外はリクエスト期間全体。
     params["time_increment"] = (
@@ -571,7 +585,70 @@ def extract_meta_delivery(data, scope):
         raise ExportError("Meta API returned invalid delivery metrics.") from None
 
 
-def build_row(scope, data, report_level="campaign"):
+def checkout_count(actions):
+    total = 0.0
+    for action in actions:
+        if action["action_type"] != CHECKOUT_ACTION_TYPE:
+            continue
+        try:
+            number = decimal_metric(action["value"])
+            if number < 0:
+                raise ValueError
+            total += number
+            if not math.isfinite(total):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise ExportError("Meta API returned an invalid checkout count.") from None
+    return total
+
+
+def meta_report_identity(scope, data, report_level):
+    # Identity follows output grain, using IDs rather than display names.
+    # Each non-day call covers a single requested aggregate period.
+    # Only daily reports need the row date as part of the join key.
+    key = [data["campaign_id"]]
+    if scope == "day":
+        key.append(data["date_start"])
+    if report_level == "adset" or scope == "ad":
+        key.append(data["adset_id"])
+    if scope == "ad":
+        key.append(data["ad_id"])
+    breakdown = BREAKDOWNS[scope]
+    if breakdown:
+        key.append(normalize_hour(data[breakdown]) if scope == "hour" else data[breakdown])
+    return tuple(key)
+
+
+def merge_meta_checkout(scope, records, checkout_records, report_level):
+    checkout_totals, examples = {}, {}
+    for item in checkout_records:
+        key = meta_report_identity(scope, item, report_level)
+        total = checkout_totals.get(key, 0.0) + checkout_count(item.get("actions", []))
+        if not math.isfinite(total):
+            raise ExportError("Meta API returned an invalid checkout total.")
+        checkout_totals[key] = total
+        examples[key] = item
+
+    rows, base_keys = [], set()
+    for item in records:
+        key = meta_report_identity(scope, item, report_level)
+        if key in base_keys:
+            raise ExportError("Meta API returned duplicate report dimensions.")
+        base_keys.add(key)
+        value = checkout_totals.get(key, 0.0)
+        rows.append(build_row(scope, item, report_level, int(value) if value.is_integer() else value))
+    # In case the attribution request returns a checkout-only dimension, keep
+    # that result without inventing delivery or purchase conversions.
+    for key, value in checkout_totals.items():
+        if key not in base_keys and value:
+            item = {k: v for k, v in examples[key].items() if k not in {
+                "actions", "spend", "impressions", "inline_link_clicks", "video_thruplay_watched_actions",
+            }}
+            rows.append(build_row(scope, item, report_level, int(value) if value.is_integer() else value))
+    return rows
+
+
+def build_row(scope, data, report_level="campaign", m_cv=0):
     actual_date = date.fromisoformat(data["date_start"])
     month_value = to_sheet_date(first_day_of_month(actual_date)) if scope in {"month", "day"} else ""
     day_value = to_sheet_date(actual_date) if scope == "day" else ""
@@ -590,7 +667,7 @@ def build_row(scope, data, report_level="campaign"):
         data["campaign_name"],
         data.get("adset_name", "") if scope == "ad" or report_level == "adset" else "",
         data.get("ad_name", "") if scope == "ad" else "",
-        audience, fee, impressions, clicks, cv_view_1d, cv_click7d, video_views,
+        audience, fee, impressions, clicks, m_cv, cv_view_1d, cv_click7d, video_views,
     ]
 
 
@@ -606,7 +683,8 @@ def collect_campaign(token, account_id, campaign_id, start, end, report=print, r
         ranges = get_month_ranges(start, end) if scope == "month" else [(start, end)]
         for since, until in ranges:
             records = fetch_insights(token, account_id, campaign_id, scope, since, until, report, report_level)
-            rows.extend(build_row(scope, record, report_level) for record in records)
+            checkout_records = fetch_insights(token, account_id, campaign_id, scope, since, until, report, report_level, checkout_only=True)
+            rows.extend(merge_meta_checkout(scope, records, checkout_records, report_level))
     return rows
 
 
@@ -869,7 +947,7 @@ def google_campaign_rows(api, cid, media, start, end, report=print, report_level
             suffix += " AND ad_group_criterion.negative = FALSE"
         # Conversion segments and delivery metrics must be queried separately.
         delivery_query = prefix + "metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.video_trueview_views" + suffix
-        cv_query = prefix + "segments.conversion_action_name, metrics.all_conversions" + suffix
+        cv_query = prefix + "segments.conversion_action_name, metrics.all_conversions, metrics.view_through_conversions" + suffix
         grouped = {}
         for query, is_cv in ((delivery_query, False), (cv_query, True)):
             for item in api.search(query):
@@ -878,7 +956,7 @@ def google_campaign_rows(api, cid, media, start, end, report=print, report_level
                     metrics = item.get("metrics", {})
                     if not isinstance(metrics, dict):
                         raise ValueError
-                    totals = grouped.setdefault(key, [0.0, 0.0, 0, 0, 0, 0])
+                    totals = grouped.setdefault(key, [0.0, 0.0, 0, 0, 0, 0, 0])
                     if is_cv:
                         action = item.get("segments", {}).get("conversionActionName")
                         if not isinstance(action, str) or not action:
@@ -889,6 +967,8 @@ def google_campaign_rows(api, cid, media, start, end, report=print, report_level
                             totals[index] += count
                             if not math.isfinite(totals[index]):
                                 raise ValueError
+                            if index == 1:
+                                totals[6] += integer_metric(metrics.get("viewThroughConversions", 0))
                     else:
                         for i, field in enumerate(("costMicros", "impressions", "clicks", "videoTrueviewViews"), 2):
                             totals[i] += integer_metric(metrics.get(field, 0))
@@ -897,10 +977,11 @@ def google_campaign_rows(api, cid, media, start, end, report=print, report_level
         for (_, dimensions), totals in grouped.items():
             if not any(totals):
                 continue
-            cv1, cv2, cost_micros, impressions, clicks, video_views = totals
+            cv1, cv2, cost_micros, impressions, clicks, video_views, cv_view = totals
             fee = cost_micros / 1_000_000 / 0.4
             cv1, cv2, fee = (int(x) if x.is_integer() else x for x in (cv1, cv2, fee))
-            rows.append([*dimensions, fee, impressions, clicks, cv1, cv2, video_views])
+            # cv_click intentionally preserves the previous all_conversions metric.
+            rows.append([*dimensions, fee, impressions, clicks, cv1, cv_view, cv2, video_views])
     return rows
 
 
@@ -997,12 +1078,11 @@ def existing_report_rows(spreadsheet, title, grid_width):
         return [], 0
     old_header = values[0]
     legacy = 0
-    previous_google = title.endswith("G") and old_header == GOOGLE_PREVIOUS_HEADERS
-    previous_meta = title.endswith("FB") and old_header == META_PREVIOUS_HEADERS
+    previous_google = title.endswith("G") and old_header in (GOOGLE_PREVIOUS_HEADERS, GOOGLE_VIDEO_HEADERS)
+    previous_meta = title.endswith("FB") and old_header in (META_PREVIOUS_HEADERS, META_DELIVERY_HEADERS)
     if old_header != headers:
         legacy = (
-            len(GOOGLE_PREVIOUS_HEADERS) if previous_google else
-            len(META_PREVIOUS_HEADERS) if previous_meta else
+            len(old_header) if previous_google or previous_meta else
             14 if old_header == LEGACY_HEADERS else
             13 if old_header == META_PREVIOUS_HEADERS + ["CV", "campaign_id"] else
             12 if old_header == META_PREVIOUS_HEADERS + ["campaign_id"] else 0
@@ -1031,7 +1111,9 @@ def existing_report_rows(spreadsheet, title, grid_width):
             # Preserve existing Google-only metrics in their new columns.
             old_values = dict(zip(old_header, row))
             old_values["matchtype"] = GOOGLE_MATCH_TYPES.get(old_values["matchtype"], old_values["matchtype"])
-            # Video views and audience did not exist in this schema: leave unavailable values blank.
+            old_values["m_cv"] = old_values.get("all_cv_CTAボタンクリック", "")
+            old_values["cv_click"] = old_values.get("all_cv_体験申込完了", "")
+            # Uncollected historical fields, such as view-through CV, remain blank.
             row = [old_values.get(h, "") for h in GOOGLE_HEADERS]
         elif previous_meta:
             # New metrics were not previously collected; keep unknown history blank.
@@ -1049,6 +1131,8 @@ def existing_report_rows(spreadsheet, title, grid_width):
                 if row[1] not in GOOGLE_SCOPES:
                     continue
                 old_values = dict(zip(old_header, row))
+                old_values["m_cv"] = old_values.get("all_cv_CTAボタンクリック", "")
+                old_values["cv_click"] = old_values.get("all_cv_体験申込完了", "")
                 row = [old_values.get(h, "") for h in GOOGLE_HEADERS]
         for i in (2, 3):
             if row[i] != "":
@@ -1194,19 +1278,26 @@ def write_to_sheet(spreadsheet, updates, report=print):
             column_format(sheet_id, 2, 4, "DATE", "yyyy-mm-dd"),
         ])
         if title.endswith("FB"):
+            notes = {
+                "m_cv": "website_checkouts_initiated",
+                "cv_view_1d": "website_purchase",
+                "cv_click7d": "website_purchase",
+                "video_views": "ThruPlay（15秒以上、または短い動画の完了視聴）。hourはAPI制限により取得対象外。",
+            }
+        else:
+            notes = {
+                "m_cv": "CTAボタンクリック",
+                "cv_view": "体験申込完了（ビュースルーコンバージョン）",
+                "cv_click": "体験申込完了",
+                "video_views": "TrueView視聴回数（Google Ads API）",
+            }
+        for field, note in notes.items():
+            index = headers.index(field)
             commands.append({"repeatCell": {
                 "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1,
-                          "startColumnIndex": 12, "endColumnIndex": 14},
-                "cell": {"note": "website_purchase"}, "fields": "note",
+                          "startColumnIndex": index, "endColumnIndex": index + 1},
+                "cell": {"note": note}, "fields": "note",
             }})
-        video_col = headers.index("video_views")
-        video_note = ("ThruPlay（15秒以上、または短い動画の完了視聴）。hourはAPI制限により取得対象外。"
-                      if title.endswith("FB") else "TrueView視聴回数（Google Ads API）")
-        commands.append({"repeatCell": {
-            "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1,
-                      "startColumnIndex": video_col, "endColumnIndex": video_col + 1},
-            "cell": {"note": video_note}, "fields": "note",
-        }})
 
     for item in metadata.get("developerMetadata", []):
         if item["metadataKey"] == PUBLICATION_KEY:
